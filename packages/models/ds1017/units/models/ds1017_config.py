@@ -198,6 +198,11 @@ def engram_layout(cfg: DSConfig) -> tuple[list[list[list[int]]], list[list[int]]
     (n-gram size, head), each bucket range's offset in the layer's table, and one odd multiplier per
     look-back. The primes are drawn in order and never reused; the multipliers come from a
     per-layer generator and the size of the compressed vocabulary."""
+    if not cfg.engram_layer_ids:
+        return [], [], []
+    if cfg.engram_compressed_vocab_size <= 0:
+        raise ValueError("engram_compressed_vocab_size must be positive when engram_layer_ids is non-empty")
+
     import numpy as np
     from sympy import isprime
 

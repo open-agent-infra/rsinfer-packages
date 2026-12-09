@@ -20,7 +20,7 @@ rebuilt cleanly if a hot-applied config changes expert slot counts or table shap
 ``close()``.
 """
 # pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false
-# pyright: reportUnknownArgumentType=false
+# pyright: reportUnknownArgumentType=false, reportArgumentType=false, reportDeprecated=false
 
 from __future__ import annotations
 
