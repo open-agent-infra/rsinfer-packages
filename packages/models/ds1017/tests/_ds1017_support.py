@@ -9,8 +9,6 @@ from typing import Any
 
 import torch
 
-from pathlib import Path
-
 from deploy.pkg.recipes import load_recipe
 from tests.units.support.engine_tree import assembled_engine
 
