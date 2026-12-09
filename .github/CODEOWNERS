@@ -1,0 +1,9 @@
+# Default maintainers for the official RSInfer package catalog.
+# Pull requests require review from the owners of touched paths.
+* @wutianyuan1
+
+# Workflow, CI security gate, and ownership changes always require maintainer approval.
+/.github/ @wutianyuan1
+
+# Per-package maintainers can be added below as community packages grow, e.g.:
+# /packages/models/<model-name>/ @<maintainer-handle> @wutianyuan1
