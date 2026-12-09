@@ -1,5 +1,7 @@
 # RSInfer Public Packages
 
+[English](README.md) | [简体中文](README_zh.md)
+
 Official open-source package catalog for [RSInfer](https://github.com/open-agent-infra/RSInfer).
 
 Each package under `packages/` is a self-contained bundle (`package.toml`, `units/`, optional `recipe.py`, and bundled `tests/`) that installs cleanly onto a bare-core RSInfer engine workspace via `rsinfer pkg install`.
@@ -16,6 +18,16 @@ Each package under `packages/` is a self-contained bundle (`package.toml`, `unit
 | **Kernels (8)** | `kernels-reference`, `kernels-cuda`, `kernels-triton`, `kernels-flashinfer`, `kernels-torch-graph`, `kernels-ds1017`, `kernels-tilelang`, `kernels-deepinfer` |
 
 ## Usage
+
+### Install directly from the public static registry (recommended)
+
+```sh
+# From an RSInfer checkout:
+./deploy/bin/rsinfer pkg config set-registry https://open-agent-infra.github.io/rsinfer-packages
+./deploy/bin/rsinfer pkg search
+./deploy/bin/rsinfer pkg install qwen38 hicache -w ./ws --mode copy
+./deploy/bin/rsinfer pkg verify -w ./ws --pyright --pytest
+```
 
 ### Install directly from a local checkout
 
@@ -48,3 +60,11 @@ deploy/bin/rsinfer pkg verify -w ./ws --pytest
 rsinfer pkg config set-registry http://your-internal-registry:8900
 rsinfer pkg config add-registry https://open-agent-infra.github.io/rsinfer-packages
 ```
+
+## Contributing & Security Model
+
+- The official catalog (`https://open-agent-infra.github.io/rsinfer-packages`) is published as a **read-only, immutable static registry** from this repository via GitHub Actions.
+- All changes go through **Pull Requests** gated by automated CI (`verify-packages`: manifest/boundary safety, version immutability against published releases, static security & hygiene audit, and bare-core `pkg verify --pyright --pytest`) plus `CODEOWNERS` review.
+- Published `(name, version, variant)` tarballs are **immutable**—updates must bump `[package].version`, and the publish workflow preserves all prior releases via `--merge-index`.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for the full submission checklist and instructions on hosting your own third-party registry.
+

@@ -1,0 +1,71 @@
+name: Verify Packages (PR Gate)
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-packages:
+    name: verify-packages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rsinfer-packages
+        uses: actions/checkout@v4
+        with:
+          path: rsinfer-packages
+          fetch-depth: 0
+
+      - name: Checkout RSInfer core (master)
+        uses: actions/checkout@v4
+        with:
+          repository: open-agent-infra/RSInfer
+          ref: master
+          path: RSInfer
+
+      - name: Set up Node.js (for pyright)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install RSInfer CPU dev environment
+        working-directory: RSInfer
+        run: uv sync --python 3.12 --extra cpu
+
+      - name: Fetch live published index for immutability check
+        run: |
+          RSInfer/.venv/bin/python rsinfer-packages/.github/scripts/fetch_published_site.py \
+            --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+            --out _published \
+            --index-only
+
+      - name: Run package verification, immutability, security, and integration gates
+        env:
+          OMP_NUM_THREADS: "1"
+        run: |
+          PUBLISHED_ARGS=()
+          if [ -f _published/v1/index.json ]; then
+            PUBLISHED_ARGS+=(--published-index _published/v1/index.json)
+          fi
+          BASE_ARGS=()
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE_ARGS+=(--base-ref "origin/${GITHUB_BASE_REF}")
+          fi
+          RSInfer/.venv/bin/python rsinfer-packages/.github/scripts/verify_packages.py \
+            --packages-dir rsinfer-packages/packages \
+            --rsinfer-repo RSInfer \
+            "${PUBLISHED_ARGS[@]}" \
+            "${BASE_ARGS[@]}" \
+            --run-pyright \
+            --run-pytest \
+            --summary-file "${GITHUB_STEP_SUMMARY}"

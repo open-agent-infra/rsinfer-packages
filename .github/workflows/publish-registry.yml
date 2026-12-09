@@ -6,30 +6,90 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  build:
+  verify-packages:
+    name: verify-packages
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      rsinfer_sha: ${{ steps.pin_rsinfer.outputs.sha }}
     steps:
       - name: Checkout rsinfer-packages
         uses: actions/checkout@v4
         with:
           path: rsinfer-packages
 
-      - name: Checkout RSInfer CLI
+      - name: Checkout RSInfer core (master)
         uses: actions/checkout@v4
         with:
           repository: open-agent-infra/RSInfer
-          # Temporary while PR #10 (feat/pkg-manager) is open; switch back to default branch once merged.
-          ref: feat/pkg-manager
+          ref: master
+          path: RSInfer
+
+      - name: Record verified RSInfer commit SHA
+        id: pin_rsinfer
+        run: echo "sha=$(git -C RSInfer rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Node.js (for pyright)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install RSInfer CPU dev environment
+        working-directory: RSInfer
+        run: uv sync --python 3.12 --extra cpu
+
+      - name: Fetch live published index for immutability check
+        run: |
+          RSInfer/.venv/bin/python rsinfer-packages/.github/scripts/fetch_published_site.py \
+            --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+            --out _published \
+            --index-only
+
+      - name: Run package verification gates
+        env:
+          OMP_NUM_THREADS: "1"
+        run: |
+          PUBLISHED_ARGS=()
+          if [ -f _published/v1/index.json ]; then
+            PUBLISHED_ARGS+=(--published-index _published/v1/index.json)
+          fi
+          RSInfer/.venv/bin/python rsinfer-packages/.github/scripts/verify_packages.py \
+            --packages-dir rsinfer-packages/packages \
+            --rsinfer-repo RSInfer \
+            "${PUBLISHED_ARGS[@]}" \
+            --run-pyright \
+            --run-pytest \
+            --summary-file "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    needs: verify-packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_release_assets: ${{ steps.check_assets.outputs.has_assets }}
+    steps:
+      - name: Checkout rsinfer-packages
+        uses: actions/checkout@v4
+        with:
+          path: rsinfer-packages
+
+      - name: Checkout verified RSInfer CLI commit
+        uses: actions/checkout@v4
+        with:
+          repository: open-agent-infra/RSInfer
+          ref: ${{ needs.verify-packages.outputs.rsinfer_sha }}
           path: RSInfer
 
       - name: Set up Python 3.12
@@ -37,43 +97,95 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build static registry site
+      - name: Mirror existing published registry (preserves historical immutable releases)
         run: |
-          EXTRA_ARGS=""
+          python3 rsinfer-packages/.github/scripts/fetch_published_site.py \
+            --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+            --out _prev_site
+
+      - name: Build static registry site (immutable merge)
+        run: |
+          EXTRA_ARGS=()
+          if [ -f _prev_site/v1/index.json ]; then
+            EXTRA_ARGS+=(--merge-index _prev_site/v1/index.json)
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-            EXTRA_ARGS="--artifact-base-url https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+            EXTRA_ARGS+=(--artifact-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}")
           fi
           python3 RSInfer/deploy/rsinfer.py pkg build-static \
             rsinfer-packages/packages \
             --out _site \
             --public-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
             --publisher "${GITHUB_REPOSITORY_OWNER}" \
-            ${EXTRA_ARGS}
+            "${EXTRA_ARGS[@]}"
 
-      - name: Attach release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Stage release assets (tag builds only)
+        id: check_assets
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          gh release create "${TAG}" _site/release-assets/*.tar.gz \
-            --title "RSInfer Packages ${TAG}" \
-            --notes "Automated static registry release for ${TAG}." \
-            || gh release upload "${TAG}" _site/release-assets/*.tar.gz --clobber
-          rm -rf _site/release-assets
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ -d _site/release-assets ] && ls _site/release-assets/*.tar.gz >/dev/null 2>&1; then
+            mv _site/release-assets _release_assets
+            echo "has_assets=true" >> "${GITHUB_OUTPUT}"
+          else
+            rm -rf _site/release-assets
+            echo "has_assets=false" >> "${GITHUB_OUTPUT}"
+          fi
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+      - name: Upload release assets artifact for tag publish
+        if: steps.check_assets.outputs.has_assets == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: _release_assets/*.tar.gz
+          if-no-files-found: error
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
-  deploy:
+  release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.has_release_assets == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: _release_assets
+
+      - name: Publish immutable GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            EXISTING="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+            for asset in _release_assets/*.tar.gz; do
+              name="$(basename "${asset}")"
+              if printf '%s\n' "${EXISTING}" | grep -Fxq "${name}"; then
+                echo "error: immutable release asset already exists on ${TAG}: ${name}" >&2
+                exit 1
+              fi
+            done
+            gh release upload "${TAG}" _release_assets/*.tar.gz
+          else
+            gh release create "${TAG}" _release_assets/*.tar.gz \
+              --title "RSInfer Packages ${TAG}" \
+              --notes "Automated immutable static registry release for ${TAG}."
+          fi
+
+  deploy:
+    needs: [build, release]
+    if: always() && needs.build.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
