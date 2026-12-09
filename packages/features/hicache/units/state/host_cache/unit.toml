@@ -1,0 +1,29 @@
+[unit]
+id = "state.host_cache"
+kind = "state"
+process = ["worker"]
+entry = "state.host_cache.unit:Unit"
+
+[provides]
+services = ["state.host_cache@1"]
+
+[requires]
+# Weights only: reloading models, layers, kernels, plans, executors or the scheduler keeps the host
+# cache and the shared store's client; other weights reload it. The streams only when it is on.
+services = ["state.weights@1"]
+optional = ["proc.streams@1"]
+
+[reads]
+config = ["holder.sleep", "worker.scheduler", "hicache.capacity_bytes", "hicache.storage", "hicache.namespace"]
+
+[config]
+"hicache.direct_slot_ratio" = { type = "float", default = 0.5, binding = "startup", doc = "The part of hicache.capacity_bytes kept for slot states (GDN or DS 1017's window), the rest for KV pages." }
+"hicache.io_threads" = { type = "int", default = 2, binding = "startup", doc = "Threads of a worker that talk to the shared store." }
+"hicache.mooncake_master" = { type = "str", default = "", binding = "startup", doc = "host:port of mooncake_master." }
+"hicache.mooncake_metadata_server" = { type = "str", default = "P2PHANDSHAKE", binding = "startup", doc = "Mooncake's metadata server; P2PHANDSHAKE needs none." }
+"hicache.mooncake_protocol" = { type = "str", default = "tcp", binding = "startup", doc = "Mooncake transfer protocol: tcp or rdma." }
+"hicache.mooncake_device" = { type = "str", default = "", binding = "startup", doc = "RDMA devices for Mooncake (e.g. mlx5_0); empty for tcp." }
+"hicache.mooncake_local_hostname" = { type = "str", default = "", binding = "startup", doc = "The address other Mooncake clients reach this worker at (they read what it stores in its segment from there): it must resolve and be reachable from them. Empty: POD_IP, HOST_IP, else this host's name resolved." }
+"hicache.mooncake_segment_bytes" = { type = "int", default = 1073741824, binding = "startup", doc = "Memory each worker gives the Mooncake Store pool." }
+"hicache.mooncake_buffer_bytes" = { type = "int", default = 536870912, binding = "startup", doc = "Mooncake client's local transfer buffer; at least one slot state." }
+"hicache.mooncake_retry_s" = { type = "float", default = 10.0, binding = "startup", doc = "After a failed connection to mooncake_master, try again after this long; calls meanwhile are misses." }

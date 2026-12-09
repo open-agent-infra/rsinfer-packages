@@ -1,0 +1,14 @@
+[unit]
+id = "layers.rope"
+kind = "logic"
+process = ["worker"]
+entry = "layers.rope.unit:Unit"
+
+[provides]
+services = ["layers.rope@1"]
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[reads]
+config = ["batch.max_context_len"]

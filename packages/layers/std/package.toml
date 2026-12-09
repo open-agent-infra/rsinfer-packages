@@ -1,0 +1,25 @@
+[package]
+name = "layers-std"
+version = "0.1.0"
+category = "layer"
+description = "Standard transformer & hybrid layers: attention, GDN, linear, norm, RoPE, and activation."
+tags = ["layers", "attention", "gdn", "linear", "norm", "rope", "activation"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["layers.activation@1", "layers.attn@1", "layers.gdn@1", "layers.linear@1", "layers.norm@1", "layers.rope@1"]
+capabilities = ["layers.std@1"]
+
+[requires]
+packages = ["layers-common", "state-kv-paged", "state-gdn-slots"]
+capabilities = ["op.pack.base@1"]
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_layers_std.py"]

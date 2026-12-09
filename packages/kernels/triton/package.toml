@@ -1,0 +1,31 @@
+[package]
+name = "kernels-triton"
+version = "0.1.0"
+category = "kernel"
+description = "Triton fused kernels for GDN/Mamba, QK RMSNorm+RoPE+Gate, and causal conv1d."
+tags = ["kernels", "triton", "gdn", "qwen38", "gpu"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cuda"]
+archs = ["sm80", "sm89", "sm90", "sm100", "sm103"]
+python_packages = ["triton"]
+
+[provides]
+services = []
+capabilities = ["op.pack.triton@1"]
+
+[requires]
+packages = ["kernels-reference"]
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_triton_catalog.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Triton kernels for Qwen3.8 GDN/attention ops. Check arch.py for target SM tile heuristics."

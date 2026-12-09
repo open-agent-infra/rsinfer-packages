@@ -1,0 +1,25 @@
+[package]
+name = "state-expert-placement"
+version = "0.1.0"
+category = "state"
+description = "Dynamic MoE expert placement state table driven by policy.rebalance@1 (EPLB)."
+tags = ["state", "moe", "eplb", "ep"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["expert.placement@1"]
+capabilities = ["expert.placement@1"]
+
+[requires]
+packages = []
+capabilities = ["policy.rebalance@1"]
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_expert_placement.py"]

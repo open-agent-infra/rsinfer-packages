@@ -1,0 +1,25 @@
+[package]
+name = "state-gdn-slots"
+version = "0.1.0"
+category = "state"
+description = "GDN/Mamba recurrent conv + temporal state slot pool (state.gdn.slots@1)."
+tags = ["state", "gdn", "mamba", "recurrent", "ssm"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["state.gdn.slots@1"]
+capabilities = ["state.gdn.slots@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_gdn_slots.py"]

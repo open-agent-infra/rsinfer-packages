@@ -1,0 +1,83 @@
+name: Publish Static Package Registry
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rsinfer-packages
+        uses: actions/checkout@v4
+        with:
+          path: rsinfer-packages
+
+      - name: Checkout RSInfer CLI
+        uses: actions/checkout@v4
+        with:
+          repository: open-agent-infra/RSInfer
+          # Temporary while PR #10 (feat/pkg-manager) is open; switch back to default branch once merged.
+          ref: feat/pkg-manager
+          path: RSInfer
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build static registry site
+        run: |
+          EXTRA_ARGS=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            EXTRA_ARGS="--artifact-base-url https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          fi
+          python3 RSInfer/deploy/rsinfer.py pkg build-static \
+            rsinfer-packages/packages \
+            --out _site \
+            --public-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+            --publisher "${GITHUB_REPOSITORY_OWNER}" \
+            ${EXTRA_ARGS}
+
+      - name: Attach release assets on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release create "${TAG}" _site/release-assets/*.tar.gz \
+            --title "RSInfer Packages ${TAG}" \
+            --notes "Automated static registry release for ${TAG}." \
+            || gh release upload "${TAG}" _site/release-assets/*.tar.gz --clobber
+          rm -rf _site/release-assets
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

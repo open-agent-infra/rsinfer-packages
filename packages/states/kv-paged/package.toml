@@ -1,0 +1,25 @@
+[package]
+name = "state-kv-paged"
+version = "0.1.0"
+category = "state"
+description = "Paged KV cache pool implementing StateStore (supports standard and compressed KV)."
+tags = ["state", "kv", "paged", "cache"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["state.kv.paged@1"]
+capabilities = ["state.kv.paged@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kv_paged.py"]

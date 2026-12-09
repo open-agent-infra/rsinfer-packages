@@ -1,0 +1,18 @@
+[unit]
+id = "state.kv_paged"
+kind = "state"
+process = ["worker"]
+entry = "state.kv_paged.unit:Unit"
+
+[provides]
+services = ["state.kv.paged@1"]
+
+[reads]
+config = ["state.kv.page_size"]
+
+[config]
+"state.kv.dtype" = { type = "str", default = "auto", binding = "startup", doc = "KV cache dtype (SGLang's --kv-cache-dtype): auto, the model's dtype; or bf16, f16, f32" }
+"state.kv.pages" = { type = "int", default = 0, binding = "startup", doc = "Usable KV pages, page 0 being padding; 0: as many as core.state.holder gives" }
+
+[requires]
+services = ["state.holder@1"]

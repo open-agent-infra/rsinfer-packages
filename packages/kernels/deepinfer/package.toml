@@ -1,0 +1,31 @@
+[package]
+name = "kernels-deepinfer"
+version = "0.1.0"
+category = "kernel"
+description = "DeepInfer SM100 FP4/FP8 megakernel & fused EP MoE op pack for DeepSeek-V4.1."
+tags = ["kernels", "deepinfer", "megakernel", "megamoe", "fp4", "sm100", "ds1017"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cuda"]
+archs = ["sm100"]
+python_packages = ["deep_gemm", "flash_mla", "tile_kernels", "deep_select"]
+
+[provides]
+services = []
+capabilities = ["op.pack.deepinfer@1"]
+
+[requires]
+packages = ["kernels-ds1017"]
+capabilities = ["model.ds1017@1"]
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kernels_deepinfer.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "SM100-tuned DeepInfer megakernel & fused EP MoE. Use `rsinfer pkg adapt kernels-deepinfer --arch <target>` to port to a new GPU arch (e.g. sm103)."

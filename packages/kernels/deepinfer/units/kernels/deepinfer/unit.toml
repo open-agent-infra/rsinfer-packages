@@ -1,0 +1,15 @@
+[unit]
+id = "kernels.deepinfer"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.deepinfer.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[reads]
+# How many tokens a rank brings to one step at most: the size of its part of the fused MoE buffer.
+config = ["sched.token_budget", "batch.max_rows", "deepinfer.nvlink_engram"]
+
+[config]
+"deepinfer.force_random_gate" = { type = "bool", default = false, binding = "startup", doc = "Benchmarks only: the fused MoE gate picks every token's experts at random, so the ranks carry even loads, as DeepInfer's examples/benchmark.py measures (DEEPINFER_FORCE_LOAD_BALANCE). The text is then meaningless" }

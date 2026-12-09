@@ -1,0 +1,15 @@
+[unit]
+id = "state.swa_slots"
+kind = "state"
+process = ["worker"]
+entry = "state.swa_slots.unit:Unit"
+
+[provides]
+services = ["state.swa.slots@1"]
+
+[config]
+"state.swa.slots" = { type = "int", default = 0, binding = "startup", doc = "Usable request slots, slot 0 being padding; 0: as many as core.state.holder gives" }
+"state.swa.cuda_copy" = { type = "bool", default = false, binding = "startup", doc = "Use batched custom CUDA kernel for slot copies and clears on GPU." }
+
+[requires]
+services = ["state.holder@1"]

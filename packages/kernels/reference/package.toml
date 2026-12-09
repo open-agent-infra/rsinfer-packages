@@ -1,0 +1,25 @@
+[package]
+name = "kernels-reference"
+version = "0.1.0"
+category = "kernel"
+description = "Portable PyTorch reference op definitions and implementations (CPU and CUDA baseline)."
+tags = ["kernels", "reference", "cpu", "cuda"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = []
+capabilities = ["op.pack.base@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_reference_pkg.py"]

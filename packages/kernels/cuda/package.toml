@@ -1,0 +1,26 @@
+[package]
+name = "kernels-cuda"
+version = "0.1.0"
+category = "kernel"
+description = "Custom JIT-compiled CUDA C++ kernels (KV store, etc.) for NVIDIA GPUs."
+tags = ["kernels", "cuda", "gpu"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cuda"]
+archs = ["sm80", "sm89", "sm90", "sm100"]
+
+[provides]
+services = []
+capabilities = ["op.pack.cuda@1"]
+
+[requires]
+packages = ["kernels-reference"]
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_cuda_build.py"]

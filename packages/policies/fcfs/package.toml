@@ -1,0 +1,25 @@
+[package]
+name = "policy-fcfs"
+version = "0.1.0"
+category = "policy"
+description = "First-come first-served waiting-request ordering policy (policy.order@1)."
+tags = ["policy", "scheduler", "fcfs"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = ["policy.order@1"]
+capabilities = ["policy.order@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_fcfs.py"]

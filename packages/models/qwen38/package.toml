@@ -1,0 +1,36 @@
+[package]
+name = "qwen38"
+version = "0.1.0"
+category = "model"
+description = "Qwen3.8 / Qwen3.5 hybrid GDN + full-attention text model with optional EAGLE/MTP drafting."
+tags = ["qwen", "qwen38", "qwen3.5", "hybrid", "gdn", "mtp", "eagle"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+archs = []
+python_packages = []
+
+[provides]
+services = ["model@1"]
+capabilities = ["model@1", "model.qwen38@1"]
+models = ["Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"]
+
+[requires]
+packages = ["state-kv-paged", "state-gdn-slots", "layers-common", "layers-std"]
+capabilities = ["policy.order@1", "policy.compose@1", "op.pack.base@1"]
+
+[recommends]
+packages = ["kernels-triton", "kernels-flashinfer", "kernels-cuda", "kernels-torch-graph"]
+
+[entry]
+units_root = "units"
+recipe = "recipe.py"
+
+[verify]
+pytest = ["tests/test_qwen38.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Hybrid GDN + paged-attention model. Accelerators register into kernels.catalog@1 without modifying model code."

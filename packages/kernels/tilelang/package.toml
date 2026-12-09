@@ -1,0 +1,31 @@
+[package]
+name = "kernels-tilelang"
+version = "0.1.0"
+category = "kernel"
+description = "TileLang sparse attention & compressed-KV kernels for DeepSeek-V4.1 (SM90/SM100)."
+tags = ["kernels", "tilelang", "ds1017", "sparse-attention", "sm100"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cuda"]
+archs = ["sm90", "sm100"]
+python_packages = ["tilelang"]
+
+[provides]
+services = []
+capabilities = ["op.pack.tilelang@1"]
+
+[requires]
+packages = ["kernels-ds1017"]
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kernels_tilelang.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "TileLang kernels for DS1017 sparse/compressed attention. Port tile schedules when targeting new SM architectures."
