@@ -1,0 +1,25 @@
+[package]
+name = "kernels-ergo"
+version = "0.1.0"
+category = "kernel"
+description = "Amazon Ergo op definitions, MXFP4 codec, Interleaved RoPE, ErgoResidual FP32 math, and reference/GPU ops."
+tags = ["kernels", "ergo", "mxfp4", "swa", "rope", "relu2", "moe"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = []
+capabilities = ["op.pack.ergo@1"]
+
+[requires]
+packages = ["kernels-reference"]
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_ergo_kernels.py"]

@@ -1,0 +1,16 @@
+[unit]
+id = "layers.ergo"
+kind = "logic"
+process = ["worker"]
+entry = "layers.ergo.unit:Unit"
+
+[provides]
+services = ["layers.ergo@1"]
+
+[requires]
+services = ["kernels.catalog@1", "state.swa.slots@1", "comm.group@1"]
+
+[config]
+"ergo.backend" = { type = "str", default = "auto", binding = "startup", doc = "Ergo layer kernel backend: auto or reference" }
+"ergo.prefill_backend" = { type = "str", default = "", binding = "startup", doc = "Override Ergo backend for prefill steps (empty uses ergo.backend)" }
+"ergo.decode_backend" = { type = "str", default = "", binding = "startup", doc = "Override Ergo backend for decode steps (empty uses ergo.backend)" }

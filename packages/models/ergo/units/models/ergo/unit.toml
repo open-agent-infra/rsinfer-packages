@@ -1,0 +1,19 @@
+[unit]
+id = "models.ergo"
+kind = "logic"
+process = ["worker"]
+entry = "models.ergo.unit:Unit"
+
+[provides]
+services = ["model@1"]
+
+[requires]
+services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.swa.slots@1",
+            "layers.attn@1", "layers.ergo@1", "comm.group@1"]
+
+[config]
+"ergo.dspark_path" = { type = "str", default = "", binding = "startup", doc = "Local directory containing Amazon Ergo-dspark draft checkpoint (config.json + model.safetensors)." }
+
+[reads]
+config = ["model.path", "model.hf_config", "state.kv.page_size", "state.kv.dtype",
+          "spec.algorithm", "spec.num_draft_tokens", "batch.max_rows", "batch.max_context_len"]

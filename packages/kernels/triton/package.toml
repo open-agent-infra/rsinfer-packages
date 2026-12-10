@@ -1,6 +1,6 @@
 [package]
 name = "kernels-triton"
-version = "0.1.0"
+version = "0.1.1"
 category = "kernel"
 description = "Triton fused kernels for GDN/Mamba, QK RMSNorm+RoPE+Gate, and causal conv1d."
 tags = ["kernels", "triton", "gdn", "qwen38", "gpu"]
@@ -17,7 +17,7 @@ services = []
 capabilities = ["op.pack.triton@1"]
 
 [requires]
-packages = ["kernels-reference"]
+packages = ["kernels-reference>=0.1.1"]
 capabilities = []
 
 [entry]

@@ -1,6 +1,6 @@
 [package]
 name = "layers-std"
-version = "0.1.0"
+version = "0.1.1"
 category = "layer"
 description = "Standard transformer & hybrid layers: attention, GDN, linear, norm, RoPE, and activation."
 tags = ["layers", "attention", "gdn", "linear", "norm", "rope", "activation"]

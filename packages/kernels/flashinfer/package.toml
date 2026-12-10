@@ -1,6 +1,6 @@
 [package]
 name = "kernels-flashinfer"
-version = "0.1.0"
+version = "0.1.1"
 category = "kernel"
 description = "FlashInfer paged attention, RMSNorm, and sampling kernels for Hopper/Blackwell GPUs."
 tags = ["kernels", "flashinfer", "attention", "gpu"]
@@ -9,7 +9,7 @@ tags = ["kernels", "flashinfer", "attention", "gpu"]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
 devices = ["cuda"]
-archs = ["sm80", "sm89", "sm90", "sm100"]
+archs = ["sm80", "sm89", "sm90", "sm100", "sm103"]
 python_packages = ["flashinfer"]
 
 [provides]

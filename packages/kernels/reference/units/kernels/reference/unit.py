@@ -70,6 +70,8 @@ DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
     ("spec.accept@1", "the drafts a chain verify accepts: greedy, or target-only speculative sampling with coins "
      "from (seed, position) (verify_tree_greedy, tree_speculative_sampling_target_only)", spec.accept, Tolerance(),
      False),
+    ("spec.post_accept@1", "post-accept speculative metadata update: commit_steps, track_steps, extend_last_idx, "
+     "last_token, and device-resident committed lengths", spec.post_accept, Tolerance(), True),
 )
 """(definition, what it computes, reference function, tolerance a solution is held to, batch
 invariant). Batch invariant are the references that loop over sequences or only move data; the

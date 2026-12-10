@@ -73,6 +73,15 @@ class Metadata:
     """The metadata of a graph bucket: fixed buffers, filled before each replay."""
 
 
+@dataclass(frozen=True)
+class NativeDraftLayout:
+    """``DraftGraphLayout`` view over ``TorchNativeAttnBackend``'s fixed decode bucket buffers."""
+
+    row_indices: torch.Tensor
+    out_loc: torch.Tensor
+    token_seq_lens: torch.Tensor
+
+
 class TorchNativeAttnBackend:
     """One of the backends behind ``layers.attn@1``: the kernels that read ``req_to_token``."""
 
@@ -81,33 +90,75 @@ class TorchNativeAttnBackend:
         self.kv = kv
         self.forward_metadata: Metadata | None = None
         self.graph_metadata: dict[int, Metadata] = {}
+        self.verify_metadata: dict[int, tuple[int, Metadata]] = {}
         self.generation = 0
         self.graph_buffers: dict[str, torch.Tensor] = {}
 
     def release_graphs(self) -> None:
         self.graph_metadata.clear()
+        self.verify_metadata.clear()
         self.graph_buffers.clear()
         self.forward_metadata = None
         self.generation += 1
 
+    def _ensure_decode_bucket(self, size: int, req_to_token: torch.Tensor) -> Metadata:
+        m = self.graph_metadata.get(size)
+        if m is not None:
+            return m
+        device = req_to_token.device
+        none = torch.empty(0, dtype=torch.int64, device=device)
+        m = Metadata(True, req_to_token, torch.zeros(size, dtype=torch.int64, device=device),
+                     torch.ones(size, dtype=torch.int64, device=device), none, none,
+                     torch.zeros(size, dtype=torch.int64, device=device), graph=True)
+        self.graph_metadata[size] = m
+        self.graph_buffers.update({f"{size}.req_pool_indices": m.req_pool_indices, f"{size}.seq_lens": m.seq_lens,
+                                   f"{size}.out_cache_loc": m.out_cache_loc})
+        self.generation += 1
+        return m
+
+    def _ensure_verify_bucket(self, size: int, steps: int, req_to_token: torch.Tensor) -> Metadata:
+        existing = self.verify_metadata.get(size)
+        if existing is not None and existing[0] == steps:
+            return existing[1]
+        device = req_to_token.device
+        m = Metadata(False, req_to_token, torch.zeros(size, dtype=torch.int64, device=device),
+                     torch.full((size,), steps, dtype=torch.int64, device=device),
+                     torch.zeros(size, dtype=torch.int64, device=device),
+                     torch.full((size,), steps, dtype=torch.int64, device=device),
+                     torch.zeros(size * steps, dtype=torch.int64, device=device), graph=True)
+        self.verify_metadata[size] = (steps, m)
+        self.graph_buffers.update({f"verify.{size}.req_pool_indices": m.req_pool_indices,
+                                   f"verify.{size}.seq_lens": m.seq_lens,
+                                   f"verify.{size}.extend_prefix_lens": m.extend_prefix_lens,
+                                   f"verify.{size}.extend_seq_lens": m.extend_seq_lens,
+                                   f"verify.{size}.out_cache_loc": m.out_cache_loc})
+        self.generation += 1
+        return m
+
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         req_to_token = batch.binding.buffers()["req_to_token"]
         device = req_to_token.device
+        if key.bucket and plan.draft_tokens:
+            size, steps, n = key.bucket, plan.draft_tokens, len(plan.rows)
+            m = self._ensure_verify_bucket(size, steps, req_to_token)
+            m.req_pool_indices[n:].zero_()
+            m.extend_prefix_lens[n:].zero_()
+            if n:
+                m.req_pool_indices[:n].copy_(on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64) + 1,
+                                                       device))
+                m.extend_prefix_lens[:n].copy_(on_device(torch.tensor(list(plan.positions.values()), dtype=torch.int64),
+                                                         device))
+            m.seq_lens.copy_(m.extend_prefix_lens + steps)
+            at = m.extend_prefix_lens[:, None] + torch.arange(steps, dtype=torch.int64, device=device)
+            m.out_cache_loc.copy_(req_to_token[m.req_pool_indices[:, None], at].flatten())
+            self.forward_metadata = m
+            return
         if key.bucket:
             # init_forward_metadata_replay_cuda_graph: the bucket's fixed buffers, the rows padded
             # as SGLang pads them (PaddingPolicy.ZERO): a padded lane is the padding row, index 0,
             # with one token, so it reads and writes the padding slot only.
             size, n = key.bucket, len(plan.rows)
-            m = self.graph_metadata.get(size)
-            if m is None:
-                none = torch.empty(0, dtype=torch.int64, device=device)
-                m = Metadata(True, req_to_token, torch.zeros(size, dtype=torch.int64, device=device),
-                             torch.ones(size, dtype=torch.int64, device=device), none, none,
-                             torch.zeros(size, dtype=torch.int64, device=device), graph=True)
-                self.graph_metadata[size] = m
-                self.graph_buffers.update({f"{size}.req_pool_indices": m.req_pool_indices, f"{size}.seq_lens": m.seq_lens,
-                                           f"{size}.out_cache_loc": m.out_cache_loc})
-                self.generation += 1
+            m = self._ensure_decode_bucket(size, req_to_token)
             m.req_pool_indices[n:].zero_()
             m.seq_lens[n:].fill_(1)
             if n:
@@ -128,6 +179,73 @@ class TorchNativeAttnBackend:
                                          on_device(req_pool_indices, device),
                                          on_device(prefix + extend, device), on_device(prefix, device),
                                          on_device(extend, device), out_cache_loc.to(torch.int64))
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool:
+        vm = self.verify_metadata.get(v_bucket)
+        if vm is None or vm[0] != steps:
+            return False
+        if d_bucket > 0 and d_bucket not in self.graph_metadata:
+            return False
+        return True
+
+    def supports_draft_chain_dev(self, device: Any) -> bool:
+        del device
+        return True
+
+    def draft_graph_layout(self, size: int) -> NativeDraftLayout | None:
+        m = self.graph_metadata.get(size)
+        if m is None:
+            return None
+        return NativeDraftLayout(m.req_pool_indices, m.out_cache_loc, m.seq_lens)
+
+    def prepare_draft_chain_dev(self, batch: PersistentBatch, size: int, idx_dev: torch.Tensor) -> bool:
+        del batch
+        m = self.graph_metadata.get(size)
+        if m is None:
+            return False
+        n = int(idx_dev.shape[0])
+        m.req_pool_indices[n:].zero_()
+        if n:
+            m.req_pool_indices[:n].copy_(idx_dev)
+        self.forward_metadata = m
+        return True
+
+    def prepare_draft_graph_dev(self, batch: PersistentBatch, size: int, idx_dev: torch.Tensor,
+                                positions: torch.Tensor) -> bool:
+        m = self.graph_metadata.get(size)
+        if m is None:
+            return False
+        req_to_token = batch.binding.buffers()["req_to_token"]
+        n = int(idx_dev.shape[0])
+        m.req_pool_indices[n:].zero_()
+        m.seq_lens[n:].fill_(1)
+        if n:
+            m.req_pool_indices[:n].copy_(idx_dev)
+            m.seq_lens[:n].copy_(positions + 1)
+        m.out_cache_loc.copy_(req_to_token[m.req_pool_indices, m.seq_lens - 1])
+        self.forward_metadata = m
+        return True
+
+    def prepare_verify_graph_dev(self, batch: PersistentBatch, size: int, steps: int, rids: Sequence[int],
+                                 idx_dev: torch.Tensor, start_dev: torch.Tensor, start_lb: Sequence[int]) -> bool:
+        del rids, start_lb
+        vm = self.verify_metadata.get(size)
+        if vm is None or vm[0] != steps:
+            return False
+        m = vm[1]
+        req_to_token = batch.binding.buffers()["req_to_token"]
+        device = req_to_token.device
+        n = int(idx_dev.shape[0])
+        m.req_pool_indices[n:].zero_()
+        m.extend_prefix_lens[n:].zero_()
+        if n:
+            m.req_pool_indices[:n].copy_(idx_dev)
+            m.extend_prefix_lens[:n].copy_(start_dev)
+        m.seq_lens.copy_(m.extend_prefix_lens + steps)
+        at = m.extend_prefix_lens[:, None] + torch.arange(steps, dtype=torch.int64, device=device)
+        m.out_cache_loc.copy_(req_to_token[m.req_pool_indices[:, None], at].flatten())
+        self.forward_metadata = m
+        return True
 
     def forward(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int,
                 num_kv_heads: int, head_dim: int, scaling: float) -> torch.Tensor:
@@ -220,6 +338,41 @@ class AttnBackend:
     def forward(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int,
                 num_kv_heads: int, head_dim: int, scaling: float) -> torch.Tensor:
         return self.active.forward(layer, q, k, v, num_heads, num_kv_heads, head_dim, scaling)
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool:
+        if self.backends["decode"] is not self.native:
+            return False
+        return self.native.can_prepare_spec_dev(v_bucket, steps, d_bucket)
+
+    def supports_draft_chain_dev(self, device: Any) -> bool:
+        if self.backends["decode"] is not self.native:
+            return False
+        return self.native.supports_draft_chain_dev(device)
+
+    def draft_graph_layout(self, size: int) -> NativeDraftLayout | None:
+        if self.backends["decode"] is not self.native:
+            return None
+        return self.native.draft_graph_layout(size)
+
+    def prepare_draft_chain_dev(self, batch: PersistentBatch, size: int, idx_dev: torch.Tensor) -> bool:
+        if self.backends["decode"] is not self.native:
+            return False
+        self.active = self.native
+        return self.native.prepare_draft_chain_dev(batch, size, idx_dev)
+
+    def prepare_draft_graph_dev(self, batch: PersistentBatch, size: int, idx_dev: torch.Tensor,
+                                positions: torch.Tensor) -> bool:
+        if self.backends["decode"] is not self.native:
+            return False
+        self.active = self.native
+        return self.native.prepare_draft_graph_dev(batch, size, idx_dev, positions)
+
+    def prepare_verify_graph_dev(self, batch: PersistentBatch, size: int, steps: int, rids: Sequence[int],
+                                 idx_dev: torch.Tensor, start_dev: torch.Tensor, start_lb: Sequence[int]) -> bool:
+        if self.backends["decode"] is not self.native:
+            return False
+        self.active = self.native
+        return self.native.prepare_verify_graph_dev(batch, size, steps, rids, idx_dev, start_dev, start_lb)
 
 
 class Unit:
