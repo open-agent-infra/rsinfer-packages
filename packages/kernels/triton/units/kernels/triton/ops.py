@@ -182,3 +182,13 @@ def verify_recurrent(A_log: torch.Tensor, dt_bias: torch.Tensor, q: torch.Tensor
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, disable_state_update=True,
         intermediate_states_buffer=intermediate_states, intermediate_state_indices=intermediate_state_indices)
 
+
+def post_accept(tokens: torch.Tensor, accept: torch.Tensor, starts: torch.Tensor, idx: torch.Tensor,
+                last_tok_table: torch.Tensor, committed_dev: torch.Tensor, commit_steps: torch.Tensor,
+                kept: torch.Tensor, extend_last_idx: torch.Tensor, steps: int, track_grid: int) -> None:
+    """``spec.post_accept@1``: fused Triton post-accept metadata update."""
+    from kernels.triton.post_accept import run_post_accept
+
+    run_post_accept(tokens, accept, starts, idx, last_tok_table, committed_dev,
+                    commit_steps, kept, extend_last_idx, steps, track_grid)
+

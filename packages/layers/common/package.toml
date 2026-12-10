@@ -1,6 +1,6 @@
 [package]
 name = "layers-common"
-version = "0.1.0"
+version = "0.1.1"
 category = "layer"
 description = "Shared embedding, sampler, and kernel solution selection helper library used by all models."
 tags = ["layers", "embedding", "sampler"]
@@ -15,7 +15,7 @@ services = ["layers.embedding@1", "layers.sampler@1"]
 capabilities = ["layers.embedding@1", "layers.sampler@1"]
 
 [requires]
-packages = []
+packages = ["kernels-reference>=0.1.1"]
 capabilities = ["op.pack.base@1"]
 
 [entry]

@@ -6,16 +6,16 @@ Official open-source package catalog for [RSInfer](https://github.com/open-agent
 
 Each package under `packages/` is a self-contained bundle (`package.toml`, `units/`, optional `recipe.py`, and bundled `tests/`) that installs cleanly onto a bare-core RSInfer engine workspace via `rsinfer pkg install`.
 
-## Included Packages (20)
+## Included Packages (23)
 
 | Category | Packages |
 | --- | --- |
-| **Models (2)** | `qwen38`, `ds1017` |
+| **Models (3)** | `qwen38`, `ds1017`, `ergo` |
 | **Features (1)** | `hicache` (worker L2 CPU host prefix cache + Mooncake L3 store) |
 | **States (4)** | `state-kv-paged`, `state-gdn-slots`, `state-swa-slots`, `state-expert-placement` |
 | **Layers (2)** | `layers-common`, `layers-std` |
 | **Policies (3)** | `policy-fcfs`, `policy-prefill-first`, `policy-eplb` |
-| **Kernels (8)** | `kernels-reference`, `kernels-cuda`, `kernels-triton`, `kernels-flashinfer`, `kernels-torch-graph`, `kernels-ds1017`, `kernels-tilelang`, `kernels-deepinfer` |
+| **Kernels (10)** | `kernels-reference`, `kernels-cuda`, `kernels-triton`, `kernels-flashinfer`, `kernels-torch-graph`, `kernels-ds1017`, `kernels-ergo`, `kernels-ergo-gpu`, `kernels-tilelang`, `kernels-deepinfer` |
 
 ## Usage
 

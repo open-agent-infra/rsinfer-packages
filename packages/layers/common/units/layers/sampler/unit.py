@@ -33,6 +33,15 @@ class Sampler:
             sampled = indices.gather(-1, sampled.long().unsqueeze(-1)).squeeze(-1).to(torch.int32)
         return sampled
 
+    def argmax(self, logits: torch.Tensor, *, dtype: torch.dtype = torch.int64) -> torch.Tensor:
+        """Greedy token ids through ``sample.seeded@1`` so draft steps use the fast sampling kernel."""
+        n = int(logits.shape[0])
+        if n == 0:
+            return logits.new_empty((0,), dtype=dtype)
+        out = self.catalog.call("sample.seeded@1", {"vocab": logits.shape[-1]}, logits,
+                                [0.0] * n, [1.0] * n, [1] * n, [0] * n, [0] * n)
+        return out if out.dtype == dtype else out.to(dtype)
+
     def accept(self, logits: torch.Tensor, drafts: torch.Tensor, params: Sequence[SamplingParams],
                starts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """A verify step's tokens ``[rows, D]`` and accepted lengths ``[rows]`` (``spec.accept@1``,
@@ -43,6 +52,13 @@ class Sampler:
         return self.catalog.call("spec.accept@1", {"vocab": logits.shape[-1]}, logits, drafts,
                                  [p.temperature for p in params], [p.top_p for p in params],
                                  [p.top_k for p in params], [p.seed or 0 for p in params], starts)
+
+    def post_accept(self, tokens: torch.Tensor, accept: torch.Tensor, starts: torch.Tensor, idx: torch.Tensor,
+                    last_tok_table: torch.Tensor, committed_dev: torch.Tensor, commit_steps: torch.Tensor,
+                    kept: torch.Tensor, extend_last_idx: torch.Tensor, steps: int, track_grid: int) -> None:
+        """Update post-accept speculative metadata through the resolved ``spec.post_accept@1`` kernel."""
+        self.catalog.call("spec.post_accept@1", {}, tokens, accept, starts, idx, last_tok_table,
+                          committed_dev, commit_steps, kept, extend_last_idx, steps, track_grid)
 
 
 class Unit:

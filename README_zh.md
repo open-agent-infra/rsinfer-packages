@@ -6,16 +6,16 @@
 
 `packages/` 下的每个包都是自包含单元包（包含 `package.toml`、`units/`、可选的 `recipe.py` 与内置 `tests/`），可通过 `rsinfer pkg install` 干净装配到裸核心 RSInfer 工作区中，无需修改引擎核心。
 
-## 当前包含的包（20 个）
+## 当前包含的包（23 个）
 
 | 类别 | 包名 |
 | --- | --- |
-| **模型（2）** | `qwen38`、`ds1017` |
+| **模型（3）** | `qwen38`、`ds1017`、`ergo` |
 | **特性（1）** | `hicache`（worker 侧 L2 主机内存前缀缓存 + Mooncake L3 共享缓存） |
 | **状态（4）** | `state-kv-paged`、`state-gdn-slots`、`state-swa-slots`、`state-expert-placement` |
 | **层（2）** | `layers-common`、`layers-std` |
 | **策略（3）** | `policy-fcfs`、`policy-prefill-first`、`policy-eplb` |
-| **算子库（8）** | `kernels-reference`、`kernels-cuda`、`kernels-triton`、`kernels-flashinfer`、`kernels-torch-graph`、`kernels-ds1017`、`kernels-tilelang`、`kernels-deepinfer` |
+| **算子库（10）** | `kernels-reference`、`kernels-cuda`、`kernels-triton`、`kernels-flashinfer`、`kernels-torch-graph`、`kernels-ds1017`、`kernels-ergo`、`kernels-ergo-gpu`、`kernels-tilelang`、`kernels-deepinfer` |
 
 ## 使用方式
 

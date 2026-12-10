@@ -1,0 +1,8 @@
+[unit]
+id = "kernels.ergo_gpu"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.ergo_gpu.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
