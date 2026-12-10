@@ -182,3 +182,28 @@ def accept(logits: torch.Tensor, drafts: torch.Tensor, temperatures: Sequence[fl
     tokens = torch.cat([drafts, drafts[:, :1]], dim=1)
     tokens[rows, accepted] = drawn
     return tokens, accepted + 1
+
+
+def post_accept(tokens: torch.Tensor, accept: torch.Tensor, starts: torch.Tensor, idx: torch.Tensor,
+                last_tok_table: torch.Tensor, committed_dev: torch.Tensor, commit_steps: torch.Tensor,
+                kept: torch.Tensor, extend_last_idx: torch.Tensor, steps: int, track_grid: int) -> None:
+    """``spec.post_accept@1``: derive ``commit_steps``, ``kept``, and ``extend_last_idx`` and update
+    ``last_tok_table`` and ``committed_dev`` in place after a speculative accept step."""
+    bs = int(accept.shape[0])
+    if bs == 0:
+        return
+    acc = accept.to(torch.int64)
+    st = starts.to(torch.int64)
+    ix = idx.to(torch.int64)
+    cstep = acc - 1
+    commit_steps.copy_(cstep)
+    lanes = torch.arange(bs, dtype=torch.int64, device=acc.device)
+    extend_last_idx.copy_(lanes * steps + cstep)
+    end = st + acc
+    committed_dev[ix] = end
+    last_tok = tokens.to(torch.int64).gather(1, cstep.view(-1, 1)).view(-1)
+    last_tok_table[ix] = last_tok
+    if track_grid > 0:
+        kept.copy_(track_steps(st, acc, track_grid))
+    else:
+        kept.fill_(-1)

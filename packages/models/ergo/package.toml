@@ -1,0 +1,36 @@
+[package]
+name = "ergo"
+version = "0.1.0"
+category = "model"
+description = "Amazon Ergo 1.1T (55B active) MXFP4 MoE + 3:1 hybrid SWA-512 / Global NoPE text decoder."
+tags = ["ergo", "amazon", "moe", "mxfp4", "swa", "nope", "relu2", "hybrid"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+archs = []
+python_packages = []
+
+[provides]
+services = ["model@1", "layers.ergo@1"]
+capabilities = ["model@1", "model.ergo@1"]
+models = ["ErgoForCausalLM"]
+
+[requires]
+packages = ["state-kv-paged", "state-swa-slots", "layers-common>=0.1.1", "layers-std>=0.1.1", "kernels-ergo>=0.1.0"]
+capabilities = ["policy.order@1", "policy.compose@1", "op.pack.base@1", "op.pack.ergo@1"]
+
+[recommends]
+packages = ["kernels-ergo-gpu>=0.1.0", "kernels-flashinfer>=0.1.1", "kernels-triton>=0.1.1", "kernels-cuda>=0.1.1", "kernels-torch-graph"]
+
+[entry]
+units_root = "units"
+recipe = "recipe.py"
+
+[verify]
+pytest = ["tests/test_ergo.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Hybrid 3:1 SWA-512 + Global NoPE decoder with FP32 variance-preserving residual stream and MXFP4 ReLU^2 MoE. Global layers reuse layers.attn@1 (FlashInfer/RadixCache); local SWA layers use state.swa.slots@1. Accelerator kernel packages override ergo.*@1 via kernels.catalog@1 without modifying model code."

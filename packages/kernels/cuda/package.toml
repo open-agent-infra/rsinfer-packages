@@ -1,6 +1,6 @@
 [package]
 name = "kernels-cuda"
-version = "0.1.0"
+version = "0.1.1"
 category = "kernel"
 description = "Custom JIT-compiled CUDA C++ kernels (KV store, etc.) for NVIDIA GPUs."
 tags = ["kernels", "cuda", "gpu"]
@@ -9,7 +9,7 @@ tags = ["kernels", "cuda", "gpu"]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
 devices = ["cuda"]
-archs = ["sm80", "sm89", "sm90", "sm100"]
+archs = ["sm80", "sm89", "sm90", "sm100", "sm103"]
 
 [provides]
 services = []
