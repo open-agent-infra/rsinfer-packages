@@ -1131,7 +1131,7 @@ int project_fc(int m, int stride, uintptr_t x_bf16,
 def _find_cutlass_includes() -> list[str] | None:
     candidates: list[Path] = [Path("/usr/local/cutlass")]
     try:
-        import flashinfer
+        import flashinfer  # type: ignore[import-not-found]
 
         fi_file = getattr(flashinfer, "__file__", None)
         if fi_file:
