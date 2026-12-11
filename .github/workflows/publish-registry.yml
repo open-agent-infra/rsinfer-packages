@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      rebuild_from_scratch:
+        description: "Rebuild static registry from scratch without merging the previously published index"
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 
@@ -50,6 +56,7 @@ jobs:
         run: uv sync --python 3.12 --extra cpu
 
       - name: Fetch live published index for immutability check
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rebuild_from_scratch) }}
         run: |
           RSInfer/.venv/bin/python rsinfer-packages/.github/scripts/fetch_published_site.py \
             --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
@@ -98,6 +105,7 @@ jobs:
           python-version: "3.12"
 
       - name: Mirror existing published registry (preserves historical immutable releases)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rebuild_from_scratch) }}
         run: |
           python3 rsinfer-packages/.github/scripts/fetch_published_site.py \
             --base-url "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
