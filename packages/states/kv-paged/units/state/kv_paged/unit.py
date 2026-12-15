@@ -107,27 +107,33 @@ class KVPool:
         return self.holder.items(KIND) if self.holder is not None else 0
 
     def declare(self, decls: Sequence[StateDecl]) -> None:
-        if decls:
-            pages = self._count()
-            if not pages:
-                raise RuntimeError(f"{KIND}: no page count: set state.kv.pages, or size the states first (state.holder@1)")
-            if pages != self.pages:
-                for layer in list(self.allocated):  # another count: every layer is allocated again
-                    self._free_layer(layer)
-            self.pages = pages
-        changed: list[StateDecl] = []
+        seen: set[int] = set()
         for d in decls:
+            if d.layer in seen:
+                raise ValueError(f"{KIND}: layer {d.layer} is declared twice")
             if d.kind != KIND or d.tokens_per_item != self.page_size:
                 raise ValueError(f"{KIND} holds pages of {self.page_size} tokens, not {d.kind} {d.tokens_per_item}")
             for name, (shape, _) in d.tensors.items():
-                if not shape or self.page_size % shape[0]:
+                if not shape or shape[0] <= 0 or self.page_size % shape[0]:
                     raise ValueError(f"{KIND}: layer {d.layer}'s {name} has {shape[:1]} entries a page, which does not "
                                      f"divide a page of {self.page_size} tokens")
-            if self.decls.get(d.layer) != d:
-                changed.append(d)
+            seen.add(d.layer)
+        pages = self._count() if decls else 0  # nothing declared: nothing held
+        if decls and pages <= 0:
+            raise RuntimeError(f"{KIND}: invalid page count {pages}: set state.kv.pages > 0, "
+                               f"or size the states first (state.holder@1)")
+        known = self.decls.keys() | self.allocated.keys()
+        generation = self.generation
+        removed = known if pages != self.pages else known - seen  # another count: every layer is allocated again
+        for layer in removed:
+            self._free_layer(layer)
+        self.pages = pages
+        changed = [d for d in decls if self.decls.get(d.layer) != d]
         for d in changed:
             self._free_layer(d.layer)
-        if changed:
+        if known and (removed or changed) and self.generation == generation:
+            self.generation += 1  # before alloc, so a mid-loop OOM still invalidates bindings
+        if removed or changed:
             # As in state.gdn_slots: give the freed buffers (these, or those of a store the same
             # change rebuilds) back before allocating, or these allocations may split them.
             torch.cuda.empty_cache()
@@ -181,7 +187,7 @@ class KVPool:
         self.decls.pop(layer, None)
 
     def free(self) -> None:
-        for layer in list(self.allocated):
+        for layer in self.decls.keys() | self.allocated.keys():
             self._free_layer(layer)
 
 
