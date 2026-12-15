@@ -11,6 +11,7 @@ more: copies and transfers pin the slots they use (``pin`` / ``unpin``, from any
 
 from __future__ import annotations
 
+import heapq
 import threading
 from collections.abc import Iterable, Sequence
 
@@ -33,8 +34,8 @@ class DirectPool:
         self.slab = torch.empty(max(size, 1), dtype=torch.uint8, pin_memory=pin)
         self.regions = [self.slab[off:off + slots * s.nbytes].view(s.dtype).view(slots, s.elements)
                         for off, s in zip(self.offsets, layout.segments, strict=True)]
-        self._free = list(range(slots - 1, -1, -1))
-        """Free slots, the lowest last: taken from the end, so a batch tends to get adjacent slots."""
+        self._free = list(range(slots))
+        """Free slots as a min-heap: taken lowest-first, so a batch comes out ascending and adjacent free slots form one run."""
         self._pins = [0] * slots
         self._left: set[int] = set()
         """Slots their entry left while pinned: free once unpinned."""
@@ -50,12 +51,19 @@ class DirectPool:
             return len(self._free)
 
     def take(self, n: int) -> list[int] | None:
-        """``n`` free slots, or none at all."""
+        """``n`` free slots in ascending order, or none at all."""
+        if n < 0:
+            raise ValueError(f"{self.layout.kind}: negative slot count {n}")
+        if n == 0:
+            return []
         with self._lock:
             if len(self._free) < n:
                 return None
-            got = [self._free.pop() for _ in range(n)]
-        return got
+            return [heapq.heappop(self._free) for _ in range(n)]
+
+    def _put(self, s: int) -> None:
+        # caller holds self._lock
+        heapq.heappush(self._free, s)
 
     def give(self, slots: Iterable[int]) -> None:
         """Slots no entry holds any more."""
@@ -64,7 +72,7 @@ class DirectPool:
                 if self._pins[s]:
                     self._left.add(s)
                 else:
-                    self._free.append(s)
+                    self._put(s)
 
     def pin(self, slots: Iterable[int]) -> None:
         with self._lock:
@@ -77,7 +85,7 @@ class DirectPool:
                 self._pins[s] -= 1
                 if not self._pins[s] and s in self._left:
                     self._left.discard(s)
-                    self._free.append(s)
+                    self._put(s)
 
     def pinned(self) -> int:
         with self._lock:
