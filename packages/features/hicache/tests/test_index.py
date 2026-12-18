@@ -3,6 +3,7 @@ checkpoints evicted, a slot a copy or transfer still uses never handed out, the 
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from core.contracts.cache import block_chain_hashes
@@ -29,6 +30,12 @@ def chain(name: str, pages: int) -> tuple[bytes, ...]:
     return block_chain_hashes(name, list(range(pages * 4)), 4)
 
 
+def take(pool: DirectPool, n: int) -> list[int]:
+    got = pool.take(n)
+    assert got is not None
+    return got
+
+
 def test_segments_have_regions_of_their_own_and_runs_group_adjacent_slots() -> None:
     pool = DirectPool(PAGES, 3, pin=False)
     assert [r.shape for r in pool.regions] == [(3, 6), (3, 6)]
@@ -36,6 +43,55 @@ def test_segments_have_regions_of_their_own_and_runs_group_adjacent_slots() -> N
     ptrs, sizes = pool.buffers(2)
     assert sizes == [24, 24] and ptrs[1] - ptrs[0] == pool.offsets[1] - pool.offsets[0]
     assert runs([4, 5, 6, 9, 3, 4]) == [(4, 3, 0), (9, 1, 3), (3, 2, 4)]
+
+
+def test_returned_slots_come_back_in_ascending_contiguous_runs() -> None:
+    pool = DirectPool(PAGES, 8, pin=False)
+    first = take(pool, 4)
+    assert first == [0, 1, 2, 3]
+    pool.give(first)  # batch return
+    got = take(pool, 4)
+    assert got == [0, 1, 2, 3] and len(runs(got)) == 1
+
+    for s in got:  # per-slot return, as HostIndex._unref does
+        pool.give([s])
+    again = take(pool, 4)
+    assert again == [0, 1, 2, 3] and len(runs(again)) == 1
+
+    # Adjacent ranges returned across separate evictions coalesce into one ascending run.
+    pool.give(again)
+    a, b, c = take(pool, 2), take(pool, 3), take(pool, 3)
+    assert (a, b, c) == ([0, 1], [2, 3, 4], [5, 6, 7])
+    pool.give(c)
+    for s in b:
+        pool.give([s])
+    merged = take(pool, 6)
+    assert merged == [2, 3, 4, 5, 6, 7] and len(runs(merged)) == 1
+
+
+def test_unpinned_slots_rejoin_in_ascending_order() -> None:
+    pool = DirectPool(PAGES, 6, pin=False)
+    held = take(pool, 4)
+    assert held == [0, 1, 2, 3]
+    pool.pin(held)
+    pool.give(held)
+    assert pool.free == 2 and pool.pinned() == 4
+    pool.unpin(held[2:])
+    assert pool.free == 4 and pool.pinned() == 2
+    pool.unpin(held[:2])
+    assert pool.free == 6 and pool.pinned() == 0
+    got = take(pool, 6)
+    assert got == [0, 1, 2, 3, 4, 5] and len(runs(got)) == 1
+
+
+def test_take_handles_zero_shortage_and_negative_counts() -> None:
+    pool = DirectPool(PAGES, 3, pin=False)
+    assert pool.take(0) == [] and pool.free == 3
+    assert pool.take(4) is None and pool.free == 3
+    with pytest.raises(ValueError, match="negative"):
+        pool.take(-1)
+    assert pool.take(3) == [0, 1, 2] and pool.free == 0
+    assert pool.take(0) == [] and pool.take(1) is None
 
 
 def test_checkpoints_sharing_pages_reference_them_once_and_a_page_goes_with_its_last_checkpoint() -> None:
