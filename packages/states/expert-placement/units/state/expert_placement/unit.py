@@ -28,6 +28,7 @@ is false); the kernels still read the maps while the weights are where earlier m
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
@@ -43,6 +44,112 @@ class Policy(Protocol):
 def initial(logical: int, physical: int) -> list[int]:
     """The expert each slot holds at start."""
     return [*range(logical), *(i % logical for i in range(physical - logical))]
+
+
+def matching(weights: Sequence[Sequence[int]]) -> list[int]:
+    """Maximum-weight bipartite matching via O(W^3) integer Kuhn-Munkres (Hungarian).
+
+    Returns ``perm`` where row ``r`` matches column ``perm[r]``, maximizing
+    ``sum(weights[r][perm[r]])`` deterministically across ranks.
+    """
+    n = len(weights)
+    if n == 0:
+        return []
+    max_w = max(w for row in weights for w in row)
+    min_w = min(w for row in weights for w in row)
+    inf = (max_w - min_w + 1) * (n * n + 1)
+    u = [0] * (n + 1)
+    v = [0] * (n + 1)
+    p = [0] * (n + 1)
+    way = [0] * (n + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (n + 1)
+        used = [False] * (n + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row_i0 = weights[i0 - 1]
+            for j in range(1, n + 1):
+                if not used[j]:
+                    cur = (max_w - row_i0[j - 1]) - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    perm = [0] * n
+    for j in range(1, n + 1):
+        perm[p[j] - 1] = j - 1
+    return perm
+
+
+def align(old_row: Sequence[int], new_row: Sequence[int], local: int, logical: int
+          ) -> tuple[list[int], list[list[int]]]:
+    """Permute ``new_row``'s rank-groups and intra-rank slots to minimize movement from ``old_row``.
+
+    Ranks are matched with lexicographic integer weights ``((physical + 1) * (kept + local_clone) +
+    kept) * (ranks + 1) + (r == q)``: minimize total cross-rank transfers across all ranks first,
+    then total intra-rank copies, then rank re-indexings. Retained experts stay in their slots.
+    """
+    physical = len(new_row)
+    spare = physical - logical
+    ranks = physical // local
+    old_counts = [Counter(old_row[r * local:(r + 1) * local]) for r in range(ranks)]
+    new_counts = [Counter(new_row[q * local:(q + 1) * local]) for q in range(ranks)]
+    weights: list[list[int]] = []
+    for r in range(ranks):
+        o_cnt = old_counts[r]
+        row_w: list[int] = []
+        for q in range(ranks):
+            n_cnt = new_counts[q]
+            kept = sum(min(o_cnt.get(e, 0), c) for e, c in n_cnt.items())
+            local_clone = sum(c - min(o_cnt.get(e, 0), c) for e, c in n_cnt.items() if o_cnt.get(e, 0) > 0)
+            base_w = (physical + 1) * (kept + local_clone) + kept
+            row_w.append(base_w * (ranks + 1) + (1 if r == q else 0))
+        weights.append(row_w)
+    perm = matching(weights)
+    aligned = [-1] * physical
+    for r in range(ranks):
+        counts = dict(new_counts[perm[r]])
+        base = r * local
+        free_slots: list[int] = []
+        for s in range(local):
+            e_old = old_row[base + s]
+            if counts.get(e_old, 0) > 0:
+                aligned[base + s] = e_old
+                counts[e_old] -= 1
+            else:
+                free_slots.append(base + s)
+        rem: list[int] = []
+        for e in sorted(counts):
+            rem.extend([e] * counts[e])
+        for slot, e in zip(free_slots, rem, strict=True):
+            aligned[slot] = e
+    where: list[list[int]] = [[] for _ in range(logical)]
+    for slot, e in enumerate(aligned):
+        where[e].append(slot)
+    l2p = [slots + [-1] * (spare + 1 - len(slots)) for slots in where]
+    return aligned, l2p
 
 
 def moves(old: Sequence[int], new: Sequence[int], local: int) -> list[tuple[int, int]]:
@@ -195,11 +302,21 @@ class Placement:
         tokens = torch.zeros(steps, self.layers, self.logical, dtype=torch.int32, device=device)
         tokens.scatter_add_(-1, mine.expand(steps, -1, -1), self.window[:steps])
         tokens = self.group.reduce(tokens).cpu()
-        held, to_physical, copies = self.policy.place(tokens, self.slots_all, local)
-        held = held.to(torch.int64)
+        raw_held, _, raw_copies = self.policy.place(tokens, self.slots_all, local)
+        raw_held = raw_held.to(torch.int64)
+        held = self.held.clone()
+        to_physical = self.to_physical.cpu().clone()
+        copies = self.copies.cpu().clone()
         moved = 0
         for layer in range(self.layers):
-            moved += self._move(self.stacks(layer), self.held[layer].tolist(), held[layer].tolist())
+            if not tokens[:, layer].any():
+                continue
+            old_row = self.held[layer].tolist()
+            aligned_row, aligned_l2p = align(old_row, raw_held[layer].tolist(), local, self.logical)
+            moved += self._move(self.stacks(layer), old_row, aligned_row)
+            held[layer] = torch.tensor(aligned_row, dtype=torch.int64)
+            to_physical[layer] = torch.tensor(aligned_l2p, dtype=torch.int32)
+            copies[layer] = raw_copies[layer]
         if rank == 0:
             before, after = self._balance(tokens, self.held, self.copies.cpu()), self._balance(tokens, held, copies)
             print(f"state.expert_placement: experts placed again at step {self.steps}: {moved} slots changed, the "
