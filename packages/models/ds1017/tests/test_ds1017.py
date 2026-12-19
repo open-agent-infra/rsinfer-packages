@@ -22,14 +22,15 @@ from safetensors.torch import load_file
 
 from core.contracts.columns import Column
 from core.contracts.kernels import Implementation, Solution
-from core.contracts.plan import GRAPH
-from core.contracts.records import StateCopy
+from core.contracts.plan import GRAPH, PlanKey
+from core.contracts.records import BatchPlan, StateCopy
+from core.plan.graph import GraphPlan
 from deploy.models.hf import cut
 from kernels import ds1017_formats as formats
 from layers.ds1017.unit import Layers
 from models.ds1017_config import DSConfig, engram_layout, states
 from _ds1017_support import DSWorker, checkpoint, driver, tiny_config
-from _graphs_support import with_graphs
+from _graphs_support import StandInGraph, StandInRecorder, with_graphs
 
 PROMPTS = {0: [5, 9, 17, 33, 2, 77, 100, 3, 8, 21, 60, 61, 62, 90, 91, 92, 93, 14, 15, 16, 101, 102, 103],
            1: [7, 7, 8, 120, 44, 45, 46, 47, 48, 49, 50, 51, 52],
@@ -391,3 +392,96 @@ def test_siblings_restored_from_the_same_window_generate_their_cold_logits(worke
         logits = [first, *d.generate([row], STEPS)[row]]
         assert child.outputs == cold_ids[row]
         same({row: logits}, cold_logits, [row])
+
+
+def test_a_graph_bucket_among_ranks_reads_the_engram_rows_fetched_before_it(worker: DSWorker) -> None:
+    """``GraphPlan.capture`` warms up (calling ``end``) and then captures without a second ``fetch``:
+    a bucketed step reads ``fetched_fixed[bucket]`` and matches eager execution bit for bit."""
+    base_layers = worker.service("layers.ds1017@1")
+    model = worker.service("model@1")
+    batch = worker.service("worker.batch@1")
+    stores = list(model.stores.values())
+    batch.prepare(list(model.stores))
+
+    class TwoRankGroup:
+        size = 2
+        rank = 0
+
+        def gather(self, tensors: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[int]]:
+            n = int(tensors[0].shape[0])
+            return [torch.cat([t, t], dim=0) for t in tensors], [n, n]
+
+        def reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+            return tensor
+
+    config = {
+        "dsv4.backend": "reference",
+        "dsv4.prefill_backend": "",
+        "dsv4.decode_backend": "",
+        "dsv4.yoco_mode": "off",
+        "dsv4.yoco_keep_tokens": 140,
+    }
+    layers = Layers(
+        worker.service("kernels.catalog@1"), config, base_layers.cfg, base_layers.kv, base_layers.slots,
+        base_layers.token_map_host, base_layers.max_context_len, TwoRankGroup(), base_layers.placement,
+    )
+    all_weights = [worker.service("state.weights@1").bind(f"layers.{i}.").buffers()
+                   for i in range(base_layers.cfg.num_hidden_layers)]
+    engram_ids = base_layers.cfg.engram_layer_ids
+    assert len(engram_ids) >= 2
+    layers.set_tables(lambda: ([all_weights[i]["engram.embed.weight"] for i in engram_ids],
+                               [all_weights[i]["engram.embed.scale"] for i in engram_ids]))
+    layers.resolve(model.assembly.states)
+    assert not layers.engram_staged[GRAPH]
+
+    class EngramOnlyModel:
+        def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor) -> torch.Tensor:
+            layers.begin(input_ids, positions)
+            x = torch.zeros(input_ids.shape[0], base_layers.cfg.hc_mult, base_layers.cfg.hidden_size,
+                            dtype=torch.bfloat16)
+            for layer_id in engram_ids:
+                x = layers.engram(layer_id, x, all_weights[layer_id])
+            layers.end()
+            return x[:, 0, :].float()
+
+    engram_model = EngramOnlyModel()
+    replays: list[int] = []
+
+    def clear_scratch() -> None:
+        for store in stores:
+            store.clear(store.scratch())
+
+    graphs: dict[int, GraphPlan] = {}
+    for bucket in (4, 1):
+        gp = GraphPlan(bucket, torch.device("cpu"), [layers])
+
+        def replay_fn(g: GraphPlan = gp) -> None:
+            assert g.output is not None
+            with torch.inference_mode():
+                g.output.copy_(engram_model.forward(g.inputs, g.positions, g.last_index))
+
+        rec = StandInRecorder(StandInGraph(replay_fn, replays, bucket), clear_scratch)
+        gp.capture(batch, engram_model, stores, rec)
+        graphs[bucket] = gp
+        assert layers.fetched is None and bucket in layers.fetched_fixed
+
+    ptrs = (layers.fetched_fixed[4][0].data_ptr(), layers.fetched_fixed[4][1].data_ptr())
+    assert layers.buffers()["engram.4.0"].data_ptr() == ptrs[0]
+    assert layers.buffers()["engram.4.1"].data_ptr() == ptrs[1]
+
+    for n, tok_list in ((2, [5, 9]), (4, [5, 9, 17, 33])):
+        plan = BatchPlan(Column.of("i32", [-1] * n), Column.of("i32", [1] * n), Column.of("i32", [0] * n),
+                         Column.of("i64", tok_list), Column.of("u8", [0] * n), "decode", 0)
+        ids = torch.tensor(tok_list, dtype=torch.int64)
+        pos = torch.zeros(n, dtype=torch.int64)
+        clear_scratch()
+        out_graph = graphs[4].run(batch, plan, ids, pos, torch.arange(n)).clone()
+        assert (layers.fetched_fixed[4][0].data_ptr(), layers.fetched_fixed[4][1].data_ptr()) == ptrs
+        assert layers.fetched is None
+
+        clear_scratch()
+        layers.prepare(batch, plan, PlanKey("decode", 0))
+        layers.fetch(ids, pos)
+        assert layers.fetched is not None
+        out_eager = engram_model.forward(ids, pos, torch.arange(n))
+        assert layers.fetched is None and torch.equal(out_graph, out_eager)

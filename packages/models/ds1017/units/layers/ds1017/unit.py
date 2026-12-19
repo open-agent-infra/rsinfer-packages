@@ -589,6 +589,7 @@ class Layers:
         counts = [int(n) for n in plan.num_tokens.values()]
         starts = [int(p) for p in plan.positions.values()]
         self.step = {}
+        self.fetched = None
         self._full_kv_stored = False
         self._replay_rows = None
         self._replay = None
@@ -999,7 +1000,9 @@ class Layers:
             page = self.kv.page_size
             r2t = tables["req_to_token"]
             num_pages = -(-r2t.shape[1] // page)
-            has_eng = bool(self.cfg.engram_layer_ids)
+            has_eng = bool(self.cfg.engram_layer_ids) and (
+                self.group.size == 1 or self.engram_staged.get(self.table, False)
+            )
             n_b = rows.shape[0]
             if self.bucket:
                 bkey = (self.bucket, num_pages, has_eng)
@@ -1114,8 +1117,8 @@ class Layers:
             else:
                 fixed[0].copy_(held)
                 fixed[1].copy_(scales)
-            held, scales = fixed
-        self.fetched = (held, scales)
+        else:
+            self.fetched = (held, scales)
 
     def _hashes(self, input_ids: torch.Tensor, positions: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
         """``NgramHashState.forward``: ``[tokens, engram layers, hash cols]`` rows of the layers' tables."""
@@ -1209,8 +1212,9 @@ class Layers:
         if self.group.size == 1:
             ids = self.step["hashes"][:, index]
         elif not self.engram_staged.get(self.table, False):
-            assert self.fetched is not None
-            held, scales = self.fetched[0][:, index], self.fetched[1][:, index]
+            fetched = self.fetched_fixed.get(self.bucket) if self.bucket else self.fetched
+            assert fetched is not None
+            held, scales = fetched[0][:, index], fetched[1][:, index]
         out = self.k("ds.engram@1")(index, x, held, scales, ids, w["engram.embed.weight"], w["engram.embed.scale"],
                                      w["engram.wkv.weight"], w["engram.wkv.scale"], w["engram.wkv.packed"],
                                      w["engram.q_weight"], w["engram.k_weight"], cfg.rms_norm_eps, True)
