@@ -154,8 +154,9 @@ def load_keys(cache: torch.Tensor, entries: int, segments: torch.Tensor, total: 
     held, held_scales = formats.key_sections(cache, entries, dim)
     data = torch.zeros(total, dim // 2, dtype=torch.uint8, device=cache.device)
     scales = torch.zeros(total, dim // formats.BLOCK, dtype=torch.uint8, device=cache.device)
-    data[dst] = held.flatten(0, 1)[src]
-    scales[dst] = held_scales.flatten(0, 1)[src]
+    pages, offsets = src // entries, src % entries
+    data[dst] = held[pages, offsets]
+    scales[dst] = held_scales[pages, offsets]
     return data, scales
 
 
@@ -257,11 +258,16 @@ def index_topk_paged(p: Pieces, q_data: torch.Tensor, q_scales: torch.Tensor, we
     ascending by position, ``-1`` after them; for a candidate source its candidate blocks. The table
     past a row's own pages is not read: it may hold what another request left, pages the cache no
     longer has."""
+    if width == 0:
+        out = torch.full((q_data.shape[0], topk), NONE, dtype=torch.int64, device=cache.device)
+        chosen = (torch.full((q_data.shape[0], topk_blocks), NONE, dtype=torch.int64, device=cache.device)
+                  if mode == "source" else None)
+        return out, chosen
     dim = q_data.shape[-1] * 2
     j = torch.arange(width, device=cache.device)
     phys = torch.where(j < lens[:, None], block_table.long()[:, j // entries] * entries + j % entries, 0)
     held, held_scales = formats.key_sections(cache, entries, dim)
-    keys = _values(held.flatten(0, 1)[phys], held_scales.flatten(0, 1)[phys])
+    keys = _values(held[phys // entries, phys % entries], held_scales[phys // entries, phys % entries])
     score = p.index_score(_values(q_data, q_scales)[:, None], keys, weights[:, None])[:, 0]
     best, chosen = _choose(p, score, lens[:, None].long(), topk, mode, candidates, topk_blocks, block)
     return torch.where(best >= 0, phys.gather(1, best.clamp_min(0)), NONE), chosen
