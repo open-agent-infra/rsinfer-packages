@@ -488,15 +488,15 @@ class _DeviceState:
             p_dn.configure_sm103(414, 3, 6)
             self.plans[m, 8192] = p_dn
 
-    def ensure_capacity(self, m: int) -> None:
+    def act_buffer(self, m: int, *, large: bool = False) -> torch.Tensor:
+        """Return a persistent activation slice or a transient buffer on eager overflow so captured
+        CUDA Graphs never lose their pinned ``act_storage`` address."""
         if m <= self.max_m:
-            return
+            return (self.large_act if large else self.act)[:m]
         with torch.inference_mode(False):
-            storage = torch.empty(m * 2112, dtype=torch.bfloat16, device=self.device)
-            self.act_storage = storage
-            self.act = storage[: m * 2048].view(m, 2048)
-            self.large_act = storage.view(m, 2112)[:, :2048]
-            self.max_m = m
+            if large:
+                return torch.empty((m, 2112), dtype=torch.bfloat16, device=self.device)[:, :2048]
+            return torch.empty((m, 2048), dtype=torch.bfloat16, device=self.device)
 
     def close(self) -> None:
         for plan in self.plans.values():
@@ -609,10 +609,8 @@ class DSparkSwigluRuntime:
             return None
 
         capturing = torch.cuda.is_current_stream_capturing()
-        if m > st.max_m:
-            if capturing:
-                return None
-            st.ensure_capacity(m)
+        if m > st.max_m and capturing:
+            return None
 
         # Regime 1: Small batch (M <= 64): Split-K=2 cuBLASLt + NVRTC PDL split_swiglu (1.39x at M=8!)
         if m <= 64:
@@ -621,7 +619,7 @@ class DSparkSwigluRuntime:
                     return None
                 st._ensure_small_plans(m)
             out_t = out if out is not None else torch.empty((m, 8192), dtype=torch.bfloat16, device=x.device)
-            act = st.act[:m]
+            act = st.act_buffer(m)
             gu = st.gu[: 2 * m]
             stream = int(torch.cuda.current_stream(x.device).cuda_stream)
             st.plans[m, 4096].run(x, w_gate_up, gu, stream)
@@ -640,7 +638,7 @@ class DSparkSwigluRuntime:
                     return None
                 st._ensure_mid_down_plan(m)
             out_t = out if out is not None else torch.empty((m, 8192), dtype=torch.bfloat16, device=x.device)
-            act = (st.large_act if m > 1280 else st.act)[:m]
+            act = st.act_buffer(m, large=m > 1280)
             stream = int(torch.cuda.current_stream(x.device).cuda_stream)
             if m <= 640:
                 _quack_gemm_gated_tuned.fn(x, w_gate_up.T, None, act, config=st.gated_mid, concat_layout=("B",))
@@ -670,7 +668,7 @@ class DSparkSwigluRuntime:
             if kernel is None:
                 return None
             out_t = out if out is not None else torch.empty((m, 8192), dtype=torch.bfloat16, device=x.device)
-            act = st.act[:m]
+            act = st.act_buffer(m)
             GemmGatedMixin = _quack_v1_mods[1]
             make_scheduler_args = _quack_v1_mods[4]
             make_varlen_args = _quack_v1_mods[5]

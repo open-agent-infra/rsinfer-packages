@@ -235,7 +235,20 @@ class NvlinkEngram:
         n = ids.shape[0]
         m_pad = deep_gemm.get_tma_aligned_size(n, 4)
         total_s = self.num_layers * self.cols * self.words_s * m_pad
-        out_s_view = self.out_s_flat[:total_s].view(self.num_layers, self.cols * self.words_s, m_pad)
+        if n <= self.max_tokens and total_s <= self.out_s_flat.numel():
+            out_w = self.out_w
+            out_w_cap = self.max_tokens
+            out_s_view = self.out_s_flat[:total_s].view(self.num_layers, self.cols * self.words_s, m_pad)
+        else:
+            # Keep graph-captured output buffers pinned; allocate transient buffers on overflow.
+            with torch.inference_mode(False):
+                out_w = torch.empty(
+                    (self.num_layers, n, self.cols * self.hidden), dtype=torch.uint8, device=self.device
+                )
+                out_s_view = torch.empty(
+                    (self.num_layers, self.cols * self.words_s, m_pad), dtype=torch.int32, device=self.device
+                )
+            out_w_cap = n
         grid = (triton.cdiv(n, 32), self.num_layers * self.cols)
         _nvlink_engram_fetch_kernel[grid](
             ids,
@@ -245,10 +258,10 @@ class NvlinkEngram:
             self.w_ptrs,
             self.s_ptrs,
             self.part_rows,
-            self.out_w,
+            out_w,
             out_s_view,
             n,
-            self.max_tokens,
+            out_w_cap,
             m_pad,
             R=self.num_ranks,
             L=self.num_layers,
@@ -257,7 +270,6 @@ class NvlinkEngram:
             WORDS_S=self.words_s,
             num_warps=4,
         )
-        out_w = self.out_w
         hooks: list[Callable[[], tuple[torch.Tensor, torch.Tensor]]] = []
         for i in range(self.num_layers):
             w_slice = out_w[i, :n].view(E4M3)
@@ -271,19 +283,9 @@ class NvlinkEngram:
             dst.copy_(src)
 
     def ensure_capacity(self, max_tokens: int) -> None:
-        if max_tokens <= self.max_tokens:
-            return
-        with torch.inference_mode(False):
-            self.max_tokens = max_tokens
-            self.max_m_pad = deep_gemm.get_tma_aligned_size(max_tokens, 4)
-            self.out_w = torch.empty(
-                (self.num_layers, max_tokens, self.cols * self.hidden), dtype=torch.uint8, device=self.device
-            )
-            self.out_s_flat = torch.empty(
-                (self.num_layers * self.cols * self.words_s * self.max_m_pad,),
-                dtype=torch.int32,
-                device=self.device,
-            )
+        # Captured graphs keep ``out_w`` and ``out_s_flat`` pinned; ``fetch()`` handles eager
+        # calls exceeding ``self.max_tokens`` with transient output buffers.
+        _ = max_tokens
 
     def close(self) -> None:
         if self._sym_Holders:
