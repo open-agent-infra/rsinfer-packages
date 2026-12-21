@@ -139,3 +139,56 @@ def test_index_topk_paged_avoids_pool_copy_and_handles_empty_width() -> None:
         )
         assert out_src.shape == (3, empty_topk) and bool((out_src == compose.NONE).all())
         assert cand_src is not None and cand_src.shape == (3, topk_blocks) and bool((cand_src == compose.NONE).all())
+
+
+def test_nvlink_engram_overflow_preserves_pinned_buffers(monkeypatch: Any) -> None:
+    try:
+        import kernels.ds1017_triton as ds_triton
+        from kernels.ds1017_triton import NvlinkEngram
+    except ImportError:
+        return
+
+    buf = object.__new__(NvlinkEngram)
+    buf.device = torch.device("cpu")
+    buf.num_ranks = 2
+    buf.num_layers = 2
+    buf.cols = 4
+    buf.hidden = 32
+    buf.words_w = 4
+    buf.words_s = 1
+    buf.max_tokens = 4
+    buf.w_ptrs = torch.zeros(4, dtype=torch.int64)
+    buf.s_ptrs = torch.zeros(4, dtype=torch.int64)
+    buf.part_rows = torch.ones(2, dtype=torch.int64)
+    buf.out_w = torch.empty((2, 4, 4 * 32), dtype=torch.uint8)
+    buf.out_s_flat = torch.empty((2 * 4 * 1 * 4,), dtype=torch.int32)
+    ptrs = (buf.out_w.data_ptr(), buf.out_s_flat.data_ptr())
+
+    buf.ensure_capacity(16)
+    assert (buf.out_w.data_ptr(), buf.out_s_flat.data_ptr()) == ptrs and buf.max_tokens == 4
+
+    calls: list[tuple[torch.Tensor, torch.Tensor, int, int, int]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid: Any) -> Any:
+            def _launch(*args: Any, **_kwargs: Any) -> None:
+                # args: ids, s0, s1, s2, w_ptrs, s_ptrs, part_rows, out_w, out_s_view, n, out_w_cap, m_pad
+                calls.append((args[7], args[8], int(args[9]), int(args[10]), int(args[11])))
+            return _launch
+
+    monkeypatch.setattr(ds_triton, "_nvlink_engram_fetch_kernel", _FakeKernel())
+    monkeypatch.setattr(ds_triton.deep_gemm, "get_tma_aligned_size", lambda n, _a: ((n + 3) // 4) * 4)
+
+    # In-bounds fetch reuses pinned buffers with out_w_cap == max_tokens.
+    hooks_in = buf.fetch(torch.zeros((3, 2, 4), dtype=torch.int64))
+    assert len(hooks_in) == 2 and calls[-1][0].data_ptr() == ptrs[0] and calls[-1][3] == 4
+    w0, s0 = hooks_in[0]()
+    assert w0.shape == (3, 128) and w0.dtype == torch.float8_e4m3fn and s0.shape == (3, 4)
+
+    # Overflow fetch allocates transient buffers with out_w_cap == n and leaves pinned buffers untouched.
+    hooks_ov = buf.fetch(torch.zeros((8, 2, 4), dtype=torch.int64))
+    assert len(hooks_ov) == 2 and calls[-1][0].data_ptr() != ptrs[0] and calls[-1][1].data_ptr() != ptrs[1]
+    assert calls[-1][2] == 8 and calls[-1][3] == 8 and calls[-1][4] == 8
+    w_ov, s_ov = hooks_ov[1]()
+    assert w_ov.shape == (8, 128) and w_ov.dtype == torch.float8_e4m3fn and s_ov.shape == (8, 4)
+    assert (buf.out_w.data_ptr(), buf.out_s_flat.data_ptr()) == ptrs and buf.max_tokens == 4

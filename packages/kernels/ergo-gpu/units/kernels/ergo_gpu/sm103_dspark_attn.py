@@ -771,27 +771,65 @@ class _DeviceArena:
                 self.runner = int(native.create_runner())
                 self._release = finalize(self, native.destroy_runner, self.runner)
 
-    def ensure_batch(self, b: int, requests: int, npages: int, total_parts: int) -> None:
-        with torch.inference_mode(False):
-            if b > self.outputs.shape[1]:
-                self.outputs = torch.empty((5, b, 8, 8, 128), device=self.device, dtype=torch.bfloat16)
-            if requests > self.length.shape[0]:
-                self.length = torch.empty(requests, device=self.device, dtype=torch.int32)
-                self.query = torch.empty((requests, 64, 128), device=self.device, dtype=torch.bfloat16)
-                self.ctx = torch.empty_like(self.query)
-                self.counter = torch.zeros(max(256, requests) * 64, device=self.device, dtype=torch.int32)
-            need_pages = requests * npages + 512
-            if need_pages > self.pages.numel():
-                self.pages = torch.empty(need_pages, device=self.device, dtype=torch.int32)
-            if total_parts > self.part.shape[0]:
-                self.part = torch.empty((total_parts, 64, 128), device=self.device, dtype=torch.bfloat16)
-                self.stats = torch.empty((total_parts, 64), device=self.device, dtype=torch.float32)
-                self.den = torch.empty_like(self.stats)
-
     def next_out(self, b: int) -> torch.Tensor:
+        if b > self.outputs.shape[1]:
+            with torch.inference_mode(False):
+                return torch.empty((b, 8, 8, 128), device=self.device, dtype=torch.bfloat16)
         out = self.outputs[self.layer, :b]
         self.layer = (self.layer + 1) % 5
         return out
+
+    def split_buffers(
+        self, total_parts: int, *, need_den: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return persistent split-K scratch or transient tensors on overflow without mutating arena attrs."""
+        if total_parts <= self.part.shape[0]:
+            return self.part, self.stats, self.den
+        with torch.inference_mode(False):
+            part = torch.empty((total_parts, 64, 128), device=self.device, dtype=torch.bfloat16)
+            stats = torch.empty((total_parts, 64), device=self.device, dtype=torch.float32)
+            den = torch.empty_like(stats) if need_den else self.den
+        return part, stats, den
+
+    def decode_buffers(
+        self, requests: int, npages: int, *, pack_q: bool, need_ctx: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, bool]:
+        """Return persistent decode scratch or transient tensors on overflow without mutating arena attrs.
+
+        The trailing bool is ``True`` when ``pages`` or ``lengths`` is a fresh transient buffer, so
+        callers must pack page metadata even when ``pack_pages=False`` was requested across layers.
+        """
+        need_pages = requests * npages + 512
+        pages_overflow = need_pages > self.pages.numel()
+        reqs_overflow = requests > self.length.shape[0]
+        if not pages_overflow:
+            pages = self.pages[: requests * npages].view(requests, npages)
+        else:
+            with torch.inference_mode(False):
+                pages = torch.empty(need_pages, device=self.device, dtype=torch.int32)[
+                    : requests * npages
+                ].view(requests, npages)
+        if not reqs_overflow:
+            lengths = self.length[:requests]
+            query = self.query[:requests] if pack_q else None
+            ctx = self.ctx[:requests] if need_ctx else None
+            counter = self.counter
+        else:
+            with torch.inference_mode(False):
+                lengths = torch.empty(requests, device=self.device, dtype=torch.int32)
+                query = torch.empty((requests, 64, 128), device=self.device, dtype=torch.bfloat16) if pack_q else None
+                ctx = torch.empty((requests, 64, 128), device=self.device, dtype=torch.bfloat16) if need_ctx else None
+                counter = torch.zeros(max(256, requests) * 64, device=self.device, dtype=torch.int32)
+        return pages, lengths, query, ctx, counter, (pages_overflow or reqs_overflow)
+
+    def trtllm_workspace(self, requests: int) -> torch.Tensor:
+        """Return persistent 128 MiB arena or a transient workspace for ``_trtllm_decode`` when
+        ``requests`` exceeds the 256-request softmax-stats reservation (32 MiB + 96 MiB scratch)."""
+        need = requests * 64 * 256 * 8 + (96 << 20)
+        if need <= self.arena.numel():
+            return self.arena
+        with torch.inference_mode(False):
+            return torch.empty(need, device=self.device, dtype=torch.uint8)
 
     def close(self) -> None:
         if self._release is not None:
@@ -872,7 +910,7 @@ def _run_raw(
 ) -> torch.Tensor:
     b = int(q.shape[0])
     splits, m, n = 16, 16, 64
-    st.ensure_batch(b, b, 1, b * (splits + 1))
+    part, stats, den = st.split_buffers(b * (splits + 1), need_den=True)
     _block_parts[(splits + 1, b, 64 // m)](
         q,
         kb,
@@ -882,9 +920,9 @@ def _run_raw(
         table,
         rows,
         ends,
-        st.part,
-        st.stats,
-        st.den,
+        part,
+        stats,
+        den,
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -916,9 +954,9 @@ def _run_raw(
     )
     out = st.next_out(b)
     _sum_parts[(64, b, 2)](
-        st.part,
-        st.stats,
-        st.den,
+        part,
+        stats,
+        den,
         rows,
         ends,
         out,
@@ -950,7 +988,7 @@ def _run_split(
 ) -> torch.Tensor:
     b = int(q.shape[0])
     m, n = 32, 128
-    st.ensure_batch(b, b, 1, b * (splits + 1))
+    part, stats, _ = st.split_buffers(b * (splits + 1))
     _dspark_partials[(splits + 1, b, 64 // m)](
         q,
         kb,
@@ -960,8 +998,8 @@ def _run_split(
         table,
         rows,
         ends,
-        st.part,
-        st.stats,
+        part,
+        stats,
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -992,7 +1030,7 @@ def _run_split(
         num_stages=3,
     )
     out = st.next_out(b)
-    _reduce_dense[(32, b)](st.part, st.stats, out, splits, num_warps=1)
+    _reduce_dense[(32, b)](part, stats, out, splits, num_warps=1)
     return out
 
 
@@ -1020,11 +1058,13 @@ def _run_decode(
     cap = int(table.shape[1])
     requests = b * segments
     npages = max(1, triton.cdiv(triton.cdiv(min(cap, window), 16), segments))
-    st.ensure_batch(b, requests, npages, 0)
-    pages = st.pages[: requests * npages].view(requests, npages)
-    lengths = st.length[:requests]
     pack_q = segments > 1 or not q.is_contiguous() or (q.data_ptr() % 16 != 0)
-    query = st.query[:requests] if pack_q else q.view(b, 64, 128)
+    pages, lengths, query_buf, ctx_buf, counter, transient_meta = st.decode_buffers(
+        requests, npages, pack_q=pack_q, need_ctx=(st.native is not None)
+    )
+    if transient_meta:
+        pack_pages = True
+    query = query_buf if query_buf is not None else q.view(b, 64, 128)
     if not pack_pages:
         if pack_q:
             copy_width = 2048 if segments >= 4 else 8192
@@ -1082,7 +1122,8 @@ def _run_decode(
     s_pad = triton.next_power_of_2(segments)
     out = st.next_out(b)
     if st.native is not None:
-        ctx = st.ctx[:requests]
+        assert ctx_buf is not None
+        ctx = ctx_buf
         st.native.dspark_decode(
             st.runner,
             query,
@@ -1093,7 +1134,7 @@ def _run_decode(
             ctx,
             st.context_stats,
             st.ws,
-            st.counter,
+            counter,
             min(npages * 16, cap) or 1,
             float(scale),
             st.sm_count,
@@ -1142,7 +1183,7 @@ def _run_decode(
     ctx, lse = _trtllm_decode(
         query,
         (k.view(-1, 1, 16, 128), v.view(-1, 1, 16, 128)),
-        st.arena,
+        st.trtllm_workspace(requests),
         pages,
         lengths,
         min(npages * 16, cap) or 1,
@@ -1150,7 +1191,7 @@ def _run_decode(
         backend="trtllm-gen",
         window_left=-1,
         enable_pdl=True,
-        multi_ctas_kv_counter_buffer=st.counter.view(torch.uint8),
+        multi_ctas_kv_counter_buffer=counter.view(torch.uint8),
         return_lse=True,
     )
     _finish_lse[(64 // m, b)](
