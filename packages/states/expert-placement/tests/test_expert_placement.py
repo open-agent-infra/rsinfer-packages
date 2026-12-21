@@ -5,6 +5,8 @@ that was given the wrong rows shows."""
 
 from __future__ import annotations
 
+import itertools
+import random
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -13,7 +15,7 @@ import pytest
 import torch
 
 from policies.eplb.unit import Greedy, place
-from state.expert_placement.unit import Placement, initial, moves
+from state.expert_placement.unit import Placement, align, initial, moves
 
 
 class Ranks:
@@ -235,3 +237,114 @@ def test_a_placement_started_again_reads_where_the_experts_were_moved_from_the_r
     fresh.start(layers, logical, lambda layer: [], torch.device("cpu"),
                 torch.tensor(initial(logical, logical), dtype=torch.int32).expand(layers, -1))
     assert fresh.maps(0) == (None, None, None)  # loaded again: the initial layout, nothing to map
+
+
+def test_align_minimizes_cross_rank_moves_globally_across_all_ranks() -> None:
+    """Global lexicographic weighting ``(physical + 1)`` prevents a sum of intra-rank ``kept``
+    bonuses across ranks from outweighing a single cross-rank transfer."""
+    old_row = [0, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2]
+    new_row = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 0]
+    local, logical = 6, 3
+    aligned, l2p = align(old_row, new_row, local, logical)
+    plan = moves(old_row, aligned, local)
+    between = [(s, d) for s, d in plan if s // local != d // local]
+    assert between == []
+    # Confirm against exhaustive search over all 4! rank permutations.
+    best_between = min(
+        sum(
+            1 for s, d in moves(old_row, [e for q in p for e in new_row[q * local:(q + 1) * local]], local)
+            if s // local != d // local
+        )
+        for p in itertools.permutations(range(4))
+    )
+    assert len(between) == best_between == 0
+    for e in range(logical):
+        slots = [s for s in l2p[e] if s >= 0]
+        assert len(slots) == new_row.count(e) and all(aligned[s] == e for s in slots)
+
+
+def test_align_multiset_beats_set_collapse_for_replicas() -> None:
+    """With ``extra_experts > 0``, multiset counts minimize cross-rank transfers across hot-expert
+    replicas where naive set intersection picks the suboptimal rank bijection (7 moves vs 5)."""
+    old_row = [0, 0, 0, 0, 4, 5, 1, 2, 3, 1, 2, 3]
+    new_row = [0, 4, 5, 1, 2, 3, 0, 0, 0, 0, 1, 2]
+    aligned, l2p = align(old_row, new_row, local=6, logical=6)
+    plan = moves(old_row, aligned, local=6)
+    between = [(s, d) for s, d in plan if s // 6 != d // 6]
+    assert aligned == [0, 0, 0, 0, 1, 2, 1, 2, 3, 0, 4, 5]
+    assert len(plan) == 5 and len(between) == 5
+    for e in range(6):
+        slots = [s for s in l2p[e] if s >= 0]
+        assert len(slots) == new_row.count(e) and all(aligned[s] == e for s in slots)
+
+
+def test_align_scales_to_16_ranks_and_preserves_rank_loads() -> None:
+    """O(W^3) alignment at W=16 preserves sorted rank loads and produces zero moves on permutations."""
+    ranks, logical, extra = 16, 64, 16
+    physical = ranks * ((logical + extra) // ranks)
+    local = physical // ranks
+    gen = torch.Generator().manual_seed(77)
+    tokens = torch.randint(1, 20, (4, 1, logical), dtype=torch.int32, generator=gen)
+    tokens[:, :, 0] += 100
+    tokens[:, :, 1] += 60
+
+    raw_held, _, raw_copies = place(tokens, physical=physical, local=local)
+    aligned, l2p = align(initial(logical, physical), raw_held[0].tolist(), local, logical)
+    for e in range(logical):
+        slots = [s for s in l2p[e] if s >= 0]
+        assert len(slots) == int(raw_copies[0, e]) and all(aligned[s] == e for s in slots)
+
+    each = tokens.float() / raw_copies.float().unsqueeze(0)
+    raw_idx = raw_held.long().unsqueeze(0).expand(4, 1, physical)
+    raw_loads = each.gather(-1, raw_idx).unflatten(-1, (ranks, local)).sum(-1).sort(dim=-1).values
+    aln_idx = torch.tensor([aligned], dtype=torch.int64).unsqueeze(0).expand(4, 1, physical)
+    aln_loads = each.gather(-1, aln_idx).unflatten(-1, (ranks, local)).sum(-1).sort(dim=-1).values
+    assert torch.equal(aln_loads, raw_loads)
+
+    rng = random.Random(99)
+    rank_perm = list(range(ranks))
+    rng.shuffle(rank_perm)
+    scrambled: list[int] = []
+    for q in rank_perm:
+        grp = list(aligned[q * local:(q + 1) * local])
+        rng.shuffle(grp)
+        scrambled.extend(grp)
+    re_aligned, _ = align(aligned, scrambled, local, logical)
+    assert re_aligned == aligned and moves(aligned, re_aligned, local) == []
+
+
+def test_zero_traffic_window_preserves_existing_placement() -> None:
+    """An idle window (all-zero counts) leaves previously migrated placements intact."""
+    ranks, layers, logical, interval = 2, 2, 8, 4
+    bus = Ranks(ranks)
+    placements = [Placement(bus.of(r), Greedy(), interval, interval, 0) for r in range(ranks)]
+    weights = [stacks(p, r, layers, logical) for r, p in enumerate(placements)]
+    records = [torch.tensor(initial(logical, logical), dtype=torch.int32).expand(layers, -1).contiguous()
+               for _ in range(ranks)]
+    for r, p in enumerate(placements):
+        p.start(layers, logical, lambda layer, r=r: weights[r][layer], torch.device("cpu"), records[r])
+
+    load = torch.arange(1, logical + 1).flip(0).expand(layers, -1) * 10
+
+    def first_rebalance(rank: int) -> torch.Tensor:
+        p = placements[rank]
+        for layer in range(layers):
+            held = p.held[layer, rank * p.local:(rank + 1) * p.local]  # type: ignore[index]
+            p.count(layer).add_(load[layer][held].to(torch.int32))
+        p.step()
+        assert p.held is not None
+        return p.held.clone()
+
+    after_first = bus.run(first_rebalance)[0]
+    assert not torch.equal(after_first[0], torch.arange(logical))
+
+    def idle_interval(rank: int) -> tuple[int, torch.Tensor]:
+        p = placements[rank]
+        for _ in range(interval):
+            p.step()
+        assert p.held is not None
+        return p.placed, p.held.clone()
+
+    res = bus.run(idle_interval)
+    assert [placed for placed, _ in res] == [2] * ranks
+    assert all(torch.equal(h, after_first) for _, h in res)
