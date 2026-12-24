@@ -1,0 +1,25 @@
+[package]
+name = "feature-mooncake"
+version = "0.1.0"
+category = "feature"
+description = "Shared Mooncake RDMA transfer wrapper for tiered cache and state transfer."
+tags = ["feature", "rdma", "mooncake"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = []
+capabilities = ["transport.mooncake@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_mooncake_backend.py"]

@@ -1,6 +1,6 @@
 [package]
 name = "kernels-cuda"
-version = "0.1.1"
+version = "0.2.0"
 category = "kernel"
 description = "Custom JIT-compiled CUDA C++ kernels (KV store, etc.) for NVIDIA GPUs."
 tags = ["kernels", "cuda", "gpu"]
@@ -16,7 +16,7 @@ services = []
 capabilities = ["op.pack.cuda@1"]
 
 [requires]
-packages = ["kernels-reference"]
+packages = ["kernels-reference>=0.2.0"]
 capabilities = []
 
 [entry]

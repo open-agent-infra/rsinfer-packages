@@ -1,0 +1,11 @@
+[unit]
+id = "diagnostics.kineto"
+kind = "logic"
+process = ["worker"]
+entry = "diagnostics.kineto.unit:Unit"
+
+[capabilities]
+accept_config = true
+
+[config]
+"kineto.directory" = { type = "str", default = "", binding = "live", doc = "An empty path closes the active profile window." }

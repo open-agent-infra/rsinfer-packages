@@ -7,9 +7,13 @@ entry = "state.swa_slots.unit:Unit"
 [provides]
 services = ["state.swa.slots@1"]
 
+[capabilities]
+accept_config = true
+
 [config]
 "state.swa.slots" = { type = "int", default = 0, binding = "startup", doc = "Usable request slots, slot 0 being padding; 0: as many as core.state.holder gives" }
-"state.swa.cuda_copy" = { type = "bool", default = false, binding = "startup", doc = "Use batched custom CUDA kernel for slot copies and clears on GPU." }
+"state.swa.copy_backend" = { type = "str", default = "triton", binding = "startup", doc = "Fused SWA copy provider: cuda or triton." }
+"state.swa.cuda_copy" = { type = "bool", default = true, binding = "live", doc = "Use fused CUDA/Triton kernel for SWA slot copies and clears on GPU." }
 
 [requires]
 services = ["state.holder@1"]

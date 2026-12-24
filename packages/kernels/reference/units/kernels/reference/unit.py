@@ -4,7 +4,10 @@ the same definitions; a definition's signature is the one of the SGLang kernel i
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
+
+from core.common.pinned import PinnedRing
 
 from core.contracts.kernels import Definition, Implementation, KernelFn, Solution, Tolerance
 from kernels.reference import ops, spec
@@ -70,6 +73,8 @@ DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
     ("spec.accept@1", "the drafts a chain verify accepts: greedy, or target-only speculative sampling with coins "
      "from (seed, position) (verify_tree_greedy, tree_speculative_sampling_target_only)", spec.accept, Tolerance(),
      False),
+    ("spec.greedy_verify@1", "greedy speculative verification: argmax tokens [rows, D] and accepted "
+     "lengths [rows]", spec.greedy_verify, Tolerance(), True),
     ("spec.post_accept@1", "post-accept speculative metadata update: commit_steps, track_steps, extend_last_idx, "
      "last_token, and device-resident committed lengths", spec.post_accept, Tolerance(), True),
 )
@@ -91,11 +96,13 @@ def reference_id(definition: str) -> str:
 
 class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
+        staging = PinnedRing()
         for name, doc, fn, tolerance, batch_invariant in DEFINITIONS:
+            run = partial(fn, ring=staging) if fn in (ops.sample, spec.accept) else fn
             ref = reference_id(name)
             ctx.register("kernels.catalog@1", Definition(name, doc, ref, tolerance, batch_invariant),
                          label=f"definition {name}")
             ctx.register("kernels.catalog@1", Implementation(Solution(ref, name, f"{fn.__module__}:{fn.__name__}",
                                                                       library="torch",
-                                                                      capturable=name not in HOST_DEPENDENT), fn),
+                                                                      capturable=name not in HOST_DEPENDENT), run),
                          label=f"solution {ref}")

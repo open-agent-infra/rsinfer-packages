@@ -27,6 +27,14 @@ SOLUTIONS: tuple[tuple[str, str, bool, tuple[tuple[str, int], ...]], ...] = (
     ("gdn.verify_conv1d_update@1", "verify_conv1d_update", True, ()),
     ("gdn.verify_recurrent@1", "verify_recurrent", True, ()),
     ("gdn.commit_states@1", "commit_states", True, ()),
+    # KDA & MLA
+    ("glm.conv1d_prefill@1", "conv1d_prefill", False, ()),
+    ("glm.conv1d_update@1", "causal_conv1d_update", True, ()),
+    ("glm.kda_decode@1", "kda_decode", True, (("kda_dim", 128),)),
+    ("glm.kda_chunk@1", "kda_chunk", False, (("kda_dim", 128),)),
+    ("glm.rms_norm_gated@1", "glm_rms_norm_gated", True, ()),
+    ("glm.mla_kv_write@1", "mla_kv_write", True, ()),
+    ("glm.kda_commit_replay@1", "kda_commit_replay", True, (("kda_dim", 128),)),
     ("spec.post_accept@1", "post_accept", True, ()),
 )
 """(definition, function in ``ops``, capturable, the shape keys it fits one value of). The prefill

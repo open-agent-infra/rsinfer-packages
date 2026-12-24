@@ -1,19 +1,18 @@
 """``state.expert_placement`` (``expert.placement@1``): which slot of which rank holds each expert of
 each layer, among ranks that share a model's experts (``comm.group@1``), and placing them again from
-the tokens they take: expert parallel load balancing (doc/specs/v1-ds1017.md stage 3), after
-DeepInfer's ``model_executor/eplb`` (a679bb8).
+the tokens they take: expert parallel load balancing (EPLB).
 
 - A layer has ``logical`` experts, the ones the gate chooses, in ``physical`` slots, ``local`` of them a
   rank: rank ``r`` holds the slots ``r * local`` onwards. ``eplb.extra_experts`` adds spare slots, which
   hold copies of the experts that take most tokens. At start the slots hold the experts in the
-  checkpoint's order, then the first experts again (DeepInfer's initial layout).
+  checkpoint's order, then the first experts again (round-robin initial layout).
 - The kernels read the maps here: ``physical`` gives each chosen expert one of its slots, and the
   routed-experts kernel adds the tokens each of this rank's slots took to ``count``.
 - ``step``, once per forward on every rank: the step's counts go into a window of the last
-  ``eplb.window`` steps. Every ``eplb.interval`` steps (the first time after a quarter of it) the
+  ``eplb.window`` steps. Every ``eplb.interval`` steps (starting at ``max(1, interval // 4)``), the
   ranks sum their windows per expert, ``policy.rebalance@1`` decides the new placement, and each layer's
-  weights are moved: within a rank by copies, between ranks through one ``gather`` of the rows that
-  change rank. Every rank computes the same moves from the same maps.
+  weights are moved: within a rank by copies, between ranks by gathering the rows that change rank in
+  chunks. Every rank computes the same moves from the same maps.
 - Where the experts are is kept with the weights (``record``, the model's ``experts.placed``), and
   written with every move: a reload of the model or of this unit finds the experts where the last
   moves put them, and only weights loaded again are back in the initial layout.
@@ -21,8 +20,16 @@ DeepInfer's ``model_executor/eplb`` (a679bb8).
 Moving an expert does not change what the model computes: its weights are the same in every slot,
 and a token's term is the same on whichever rank computes it.
 
-Without spare slots and with ``eplb.interval = 0``, or on one rank, nothing is placed again (``active``
-is false); the kernels still read the maps while the weights are where earlier moves put them.
+With ``eplb.interval = 0`` no rebalancing runs. On multiple ranks the kernels still use maps for
+static replicas or weights left in a non-initial layout by earlier rebalances.
+
+For an interval ablation, reload the checkpoint weights before each arm and hold ``eplb.window`` and
+``eplb.extra_experts`` fixed. For a direct-routing control use zero extra experts in both arms and
+verify ``initial_layout=True`` and ``mapped=False`` in the off arm's startup log. Verify that the
+model's layout record was used (``record_used=True`` for models that keep one) and that the slot
+counts match across arms. Save ``placed`` and the final ``held`` layout for each arm outside timing.
+Use the step numbers in the rebalance log to time those full steps separately from steady-state
+steps: rebalancing includes a collective reduction, a device-to-host copy, and any weight moves.
 """
 
 from __future__ import annotations
@@ -224,12 +231,18 @@ class Placement:
         # ``rebalance`` change these in place from ``model.stepped`` outside it. Buffers of the same
         # shape are written in place: a graph recorded over them keeps reading them.
         with torch.inference_mode(False):
-            first = initial(logical, self.slots_all)
+            first = torch.tensor(initial(logical, self.slots_all), dtype=torch.int64, device="cpu").expand(layers, -1)
             self.record = record if record is not None and tuple(record.shape) == (layers, self.slots_all) else None
-            held = (self.record.cpu().to(torch.int64) if self.record is not None
-                    else torch.tensor(first, dtype=torch.int64).expand(layers, -1).contiguous())
+            held = self.record.cpu().to(torch.int64) if self.record is not None else first.contiguous()
             self.held = held
-            self.mapped = self.group.size > 1 and (self.active or not bool((held == torch.tensor(first)).all()))
+            initial_layout = self.record is None or torch.equal(held, first)
+            active = self.active
+            self.mapped = self.group.size > 1 and (active or not initial_layout)
+            if self.group.size > 1 and self.group.rank == 0:
+                print(f"state.expert_placement: start: interval={self.interval} window={self.window_steps} "
+                      f"extra_experts={self.extra} slots={self.slots_all} active={active} mapped={self.mapped} "
+                      f"initial_layout={initial_layout} record_used={self.record is not None} placed={self.placed}",
+                      file=sys.stderr, flush=True)
             if not self.mapped:
                 return
             spare = self.slots_all - logical

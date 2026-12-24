@@ -1,6 +1,6 @@
 [package]
 name = "layers-std"
-version = "0.1.1"
+version = "0.2.0"
 category = "layer"
 description = "Standard transformer & hybrid layers: attention, GDN, linear, norm, RoPE, and activation."
 tags = ["layers", "attention", "gdn", "linear", "norm", "rope", "activation"]
@@ -15,7 +15,7 @@ services = ["layers.activation@1", "layers.attn@1", "layers.gdn@1", "layers.line
 capabilities = ["layers.std@1"]
 
 [requires]
-packages = ["layers-common", "state-kv-paged", "state-gdn-slots"]
+packages = ["layers-common>=0.2.0", "state-kv-paged>=0.2.0", "state-gdn-slots>=0.2.0"]
 capabilities = ["op.pack.base@1"]
 
 [entry]

@@ -27,7 +27,7 @@ class Rope:
     """``layers.rope@1``."""
 
     def __init__(self, catalog: Any, max_context: int | None = None) -> None:
-        self.catalog = catalog
+        self._attn_qk_norm_rope_gate = (catalog.slot("attn.qk_norm_rope_gate@1", fp32=0), catalog.slot("attn.qk_norm_rope_gate@1", fp32=1))
         self.max_context = max_context
         self.caches: dict[tuple[int, float, str], torch.Tensor] = {}
 
@@ -49,8 +49,7 @@ class Rope:
         cache = self.cos_sin_cache(rotary_dim, max_position, base, q_gate.device,
                                    self.max_context - 1 if self.max_context is not None else
                                    int(positions.max()) if positions.numel() else 0)
-        shape = {"head_dim": head_dim, "rotary_dim": rotary_dim, "fp32": int(q_gate.dtype == torch.float32)}
-        return self.catalog.call("attn.qk_norm_rope_gate@1", shape, q_gate, k, q_weight, k_weight, cache, positions,
+        return self._attn_qk_norm_rope_gate[int(q_gate.dtype == torch.float32)].run(q_gate, k, q_weight, k_weight, cache, positions,
                                  eps, num_q_heads, num_kv_heads, head_dim, rotary_dim, has_gate)
 
 

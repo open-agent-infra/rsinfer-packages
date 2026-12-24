@@ -18,10 +18,19 @@ so each has its backend, as each attention backend of SGLang has its ``init_forw
 per-phase overrides (SGLang's ``HybridAttnBackend`` over a prefill and a decode backend). ``auto``
 is SGLang's default: the paged kernels where a library provides them (FlashInfer), else the
 native ones. A mixed step runs as an extend, as SGLang's MIXED mode.
+
+For async speculative decode ablations, pin the attention backends, ``plan.cuda_graph`` and
+its buckets across arms. Paged decode cannot overlap even with graphs; native decode can
+only overlap with usable speculative graphs and an eligible step (no eager-only bucket).
+Check ``executor.submit_timeline`` for ``async_decode=True`` before measuring the effect.
+For KV-dtype ablations, pin ``attn.backend`` and any phase overrides to compatible backends
+across dtypes, and record the per-phase solutions (including fallbacks) in the ``core.plan``
+receipt alongside each result.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -94,12 +103,14 @@ class TorchNativeAttnBackend:
         self.generation = 0
         self.graph_buffers: dict[str, torch.Tensor] = {}
 
-    def release_graphs(self) -> None:
-        self.graph_metadata.clear()
-        self.verify_metadata.clear()
-        self.graph_buffers.clear()
+    def release_graphs(self) -> object:
+        handles = (self.graph_metadata, self.verify_metadata, self.graph_buffers)
+        self.graph_metadata = {}
+        self.verify_metadata = {}
+        self.graph_buffers = {}
         self.forward_metadata = None
         self.generation += 1
+        return handles
 
     def _ensure_decode_bucket(self, size: int, req_to_token: torch.Tensor) -> Metadata:
         m = self.graph_metadata.get(size)
@@ -165,7 +176,7 @@ class TorchNativeAttnBackend:
                 m.req_pool_indices[:n].copy_(on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64) + 1,
                                                        device))
                 m.seq_lens[:n].copy_(on_device(torch.tensor(list(plan.positions.values()), dtype=torch.int64) + 1,
-                                              device))
+                                               device))
             m.out_cache_loc.copy_(req_to_token[m.req_pool_indices, m.seq_lens - 1])
             self.forward_metadata = m
             return
@@ -259,16 +270,17 @@ class TorchNativeAttnBackend:
         cache = self.kv.bind(layer).buffers()
         k_cache, v_cache = cache["k"], cache["v"]
         phase = GRAPH if m.graph else "decode" if m.decode else "prefill"
-        self.kernels(phase, "kv.store@1")(k_cache, v_cache, m.out_cache_loc, k.view(-1, num_kv_heads, head_dim),
+        ops = self.kernels.at(phase, q.shape[0])
+        ops.kv_store_v1(k_cache, v_cache, m.out_cache_loc, k.view(-1, num_kv_heads, head_dim),
                                           v.view(-1, num_kv_heads, head_dim))
         use_gqa = num_heads != num_kv_heads
         q_ = q.view(-1, num_heads, head_dim)
         o_ = o.view(-1, num_heads, head_dim)
         if m.decode:
-            self.kernels(phase, "attn.decode@1")(q_, o_, k_cache, v_cache, m.req_to_token, m.req_pool_indices,
+            ops.attn_decode_v1(q_, o_, k_cache, v_cache, m.req_to_token, m.req_pool_indices,
                                                  m.seq_lens, scaling, use_gqa, False)
         else:
-            self.kernels(phase, "attn.extend@1")(q_, o_, k_cache, v_cache, m.req_to_token, m.req_pool_indices,
+            ops.attn_extend_v1(q_, o_, k_cache, v_cache, m.req_to_token, m.req_pool_indices,
                                                  m.seq_lens, m.extend_prefix_lens, m.extend_seq_lens, scaling, use_gqa,
                                                  True)
         return o
@@ -276,6 +288,8 @@ class TorchNativeAttnBackend:
 
 class AttnBackend:
     """``layers.attn@1``: each phase's backend."""
+
+    handles_draft: bool = True
 
     def __init__(self, kernels: Kernels, kv: Any, dtype: str, speculative: bool = False) -> None:
         self.kernels = kernels
@@ -289,15 +303,15 @@ class AttnBackend:
         self.backends: dict[str, TorchNativeAttnBackend | PagedAttnBackend] = {phase: self.native for phase in PHASES}
         self.active: TorchNativeAttnBackend | PagedAttnBackend = self.native
         """The backend of the last ``prepare``: the step's ``forward`` is its."""
+        self._noted_paged_spec = False
 
     @property
     def binding(self) -> GraphBinding:
         return GraphBinding(self.native.generation + self.paged.generation,
                             {**self.native.graph_buffers, **self.paged.graph_buffers})
 
-    def release_graphs(self) -> None:
-        self.native.release_graphs()
-        self.paged.release_graphs()
+    def release_graphs(self) -> object:
+        return self.native.release_graphs(), self.paged.release_graphs()
 
     def resolve(self, states: Sequence[StateDecl]) -> Mapping[str, Mapping[str, str]]:
         shape_k, dtype_k = next(d.tensors["k"] for d in states if d.kind == KIND)
@@ -314,7 +328,25 @@ class AttnBackend:
                 calls[phase][(PAGED if paged else NATIVE)["prefill"]] = shape
             if paged:
                 calls[phase][KV_INDICES] = {}
-        return self.kernels.resolve(calls, shared=frozenset({"kv.store@1", KV_INDICES}))
+        resolved = self.kernels.resolve(calls, shared=frozenset({"kv.store@1", KV_INDICES}))
+        if self.speculative and self.backends["decode"] is self.paged and not self._noted_paged_spec:
+            print(
+                "layers.attn: paged decode selected; spec.async_overlap and spec.async_admission are unavailable "
+                "with this backend. They require native decode and usable speculative CUDA graphs.",
+                file=sys.stderr, flush=True,
+            )
+            self._noted_paged_spec = True
+        if dtype_k != self.dtype:
+            auto_native = {phase: resolved[phase][NATIVE[phase]] for phase in PHASES
+                           if self.kernels.backends[phase] == "auto" and self.backends[phase] is self.native}
+            if auto_native:
+                print(
+                    f"layers.attn: auto selected native attention (model.dtype={self.dtype}, KV dtype={dtype_k}): "
+                    f"{auto_native}. For KV-dtype ablations, pin the backend for each phase and compare the "
+                    "resolved solutions in the core.plan receipt.",
+                    file=sys.stderr, flush=True,
+                )
+        return resolved
 
     def _paged(self, phase: str, shape: Mapping[str, int]) -> bool:
         """Whether ``phase`` runs the paged kernels. A named backend that has neither family fails in

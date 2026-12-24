@@ -1,9 +1,9 @@
 [package]
 name = "policy-fcfs"
-version = "0.1.0"
+version = "0.2.0"
 category = "policy"
-description = "First-come first-served waiting-request ordering policy (policy.order@1)."
-tags = ["policy", "scheduler", "fcfs"]
+description = "Waiting-request ordering policy supporting FCFS, LPM, and SPF modes (policy.order@1)."
+tags = ["policy", "scheduler", "fcfs", "lpm"]
 
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"

@@ -51,16 +51,18 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    QUANT_HEADS: tl.constexpr = 0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    row_start = tl.program_id(0) * (QUANT_HEADS if QUANT else ROWS_PER_BLOCK)
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
-    rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
+    local_rows = tl.arange(0, ROWS_PER_BLOCK)
+    rows = row_start + local_rows
     cols = tl.arange(0, BLOCK_N)
 
     # Compute offsets for 2D tile
@@ -72,7 +74,11 @@ def _layer_norm_fwd_1pass_kernel(
     Y_base = Y + rows[:, None] * stride_y_row + col_offsets
 
     # Create mask for valid rows and columns
-    row_mask = rows[:, None] < M
+    if QUANT:
+        row_valid = (local_rows < QUANT_HEADS) & (rows < M)
+    else:
+        row_valid = rows < M
+    row_mask = row_valid[:, None]
     col_mask = cols[None, :] < N
     mask = row_mask & col_mask
 
@@ -98,8 +104,7 @@ def _layer_norm_fwd_1pass_kernel(
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
         # Store mean for each row
         mean_offsets = group * M + rows
-        mean_mask = rows < M
-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+        tl.store(Mean + mean_offsets, mean, mask=row_valid)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
@@ -112,8 +117,7 @@ def _layer_norm_fwd_1pass_kernel(
 
     # Store rstd for each row
     rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    tl.store(Rstd + rstd_offsets, rstd, mask=row_valid)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -231,17 +235,18 @@ def _layer_norm_fwd(
     if quant_heads:
         assert ngroups == 1 and M % quant_heads == 0
         # at most 1024 threads (16 wave64s) per block; each row still reduces inside one warp
-        num_warps = min(num_warps * quant_heads // rows_per_block, 16)
-        rows_per_block = quant_heads
+        num_warps = max(1, num_warps * quant_heads // rows_per_block)
+        num_warps = min(triton.next_power_of_2(num_warps), 16)
+        rows_per_block = triton.next_power_of_2(quant_heads)
         q = torch.empty(
             (M // quant_heads, quant_heads * N),
             dtype=torch.float8_e4m3fn,
             device=x.device,
         )
         s = torch.empty((M // quant_heads, 1), dtype=torch.float32, device=x.device)
-        quant = {"Q": q, "S": s, "QUANT": True}
-    # Update grid to use rows_per_block
-    grid = (triton.cdiv(M, rows_per_block), ngroups)
+        quant = {"Q": q, "S": s, "QUANT": True, "QUANT_HEADS": quant_heads}
+    # Update grid to use quant_heads (one block per token) or rows_per_block
+    grid = (triton.cdiv(M, quant_heads if quant_heads else rows_per_block), ngroups)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     with torch.cuda.device(x.device.index):
         _layer_norm_fwd_1pass_kernel[grid](

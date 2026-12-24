@@ -12,10 +12,10 @@ class Linear:
     """``layers.linear@1``."""
 
     def __init__(self, catalog: Any) -> None:
-        self.catalog = catalog
+        self._gemm_linear = catalog.slot("gemm.linear@1")
 
     def forward(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        return self.catalog.call("gemm.linear@1", {"in": weight.shape[1], "out": weight.shape[0]}, x, weight, bias)
+        return self._gemm_linear.run(x, weight, bias)
 
 
 class Unit:

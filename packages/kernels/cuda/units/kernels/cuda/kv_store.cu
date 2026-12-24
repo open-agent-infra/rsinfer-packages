@@ -1,15 +1,10 @@
-# Copyright 2023-2026 SGLang Team
-# SPDX-License-Identifier: Apache-2.0
-# Adapted from SGLang e838360 (kernels/jit/csrc/elementwise/kvcache.cuh; LICENSE.sglang): its
-# store_kvcache kernel (the split of a row over warps, 16-byte loads and stores, where it waits for
-# and releases its neighbours under programmatic dependent launch), written against PyTorch's
-# extension headers in place of SGLang's own JIT headers.
-"""CUDA C++ source of ``kv.store@1``, kept in a Python module so ``core.deps``'s import graph sees
-every edit to the C++/CUDA kernel and reloads ``kernels.cuda`` + ``core.plan`` in place."""
+// Copyright 2023-2026 SGLang Team
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from SGLang e838360 (kernels/jit/csrc/elementwise/kvcache.cuh; LICENSE.sglang): its
+// store_kvcache kernel (the split of a row over warps, 16-byte loads and stores, where it waits for
+// and releases its neighbours under programmatic dependent launch), written against PyTorch's
+// extension headers in place of SGLang's own JIT headers.
 
-from __future__ import annotations
-
-CUDA_SOURCE = r"""
 // kv.store@1 as one kernel: each token's K and V rows copied to their slots of the pool, matching
 // SGLang's store_kvcache (python/sglang/kernels/jit/csrc/elementwise/kvcache.cuh, e838360) with
 // multi-warp 16-byte vector loads/stores and SM90+/SM100 Programmatic Dependent Launch (PDL).
@@ -23,7 +18,7 @@ CUDA_SOURCE = r"""
 
 namespace {
 
-constexpr int64_t kVec = 16;  // bytes per uint4
+#include "kv_store.cuh"
 
 template <typename Loc, bool kUsePDL>
 __global__ void store_kv_kernel(const char* __restrict__ k, const char* __restrict__ v,
@@ -220,4 +215,3 @@ bool store(torch::Tensor k_cache, torch::Tensor v_cache, torch::Tensor loc, torc
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("store", &store, "kv.store@1: K and V rows to their slots, one kernel with SM90+ PDL");
 }
-"""
