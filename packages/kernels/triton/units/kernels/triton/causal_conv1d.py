@@ -34,6 +34,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     query_start_loc_ptr,
     o_ptr,  # (dim, seqlen) - actually pointing to x_ptr
     block_table_ptr,  # (num_blocks, 2) int32 (seq, chunk) rows; USE_BLOCK_TABLE only
+    out_pos_ptr,  # optional (cu_seqlen,) int32 target token slot; HAS_OUT_POS only
     # Matrix dimensions
     dim: tl.constexpr,
     total_tokens: tl.int32,  # cu_seqlen
@@ -65,6 +66,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
     OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
+    HAS_OUT_POS: tl.constexpr = False,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -399,6 +401,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             idx_feats < dim
         )  # token-index  # feature-index
         output_token = (sequence_start_index + token_offset + idx_token).to(tl.int64)
+        if HAS_OUT_POS:
+            output_token = tl.load(out_pos_ptr + output_token).to(tl.int64)
         if OUTPUT_SPLIT_SIZE:
             # Store each channel group as a contiguous [tokens, channels] plane.
             # KDA can consume Q/K/V directly without three materialization copies.
@@ -430,6 +434,8 @@ def causal_conv1d_fn(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
+    max_chunks: Optional[int] = None,
+    out_pos: Optional[torch.Tensor] = None,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -476,6 +482,9 @@ def causal_conv1d_fn(
 
     output_split_size: channel width of each independently contiguous output
         plane, or zero for the original layout. Must divide dim.
+    max_chunks: with a host grid, launch only the first `max_chunks` chunks of
+        CAUSAL_CONV1D_FWD_BLOCK_M tokens of every sequence (the first chunk also
+        updates the conv state); the caller computes the remaining tokens.
     out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
         output_split_size) when output_split_size is nonzero.
     """
@@ -564,9 +573,12 @@ def causal_conv1d_fn(
             # (num_blocks, 1, feature blocks): no host-side sequence lengths.
             return (block_table.shape[0], 1, triton.cdiv(dim, META["BLOCK_N"]))
         max_seq_len = max(seq_lens_cpu)
+        chunks = (max_seq_len + META["BLOCK_M"] - 1) // META["BLOCK_M"]
+        if max_chunks is not None:
+            chunks = min(chunks, max_chunks)
         return (
             len(seq_lens_cpu),  # batch_size
-            (max_seq_len + META["BLOCK_M"] - 1) // META["BLOCK_M"],
+            chunks,
             triton.cdiv(dim, META["BLOCK_N"]),
         )
 
@@ -581,6 +593,7 @@ def causal_conv1d_fn(
         query_start_loc,
         out,
         block_table,
+        out_pos if out_pos is not None else query_start_loc,
         # Matrix dimensions
         dim,
         cu_seqlen,
@@ -613,6 +626,7 @@ def causal_conv1d_fn(
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
+        HAS_OUT_POS=out_pos is not None,
         num_stages=2,
     )
     return out

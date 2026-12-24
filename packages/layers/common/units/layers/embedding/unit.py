@@ -12,15 +12,16 @@ class Embedding:
     """``layers.embedding@1``."""
 
     def __init__(self, catalog: Any) -> None:
-        self.catalog = catalog
+        self._embed_lookup = catalog.slot("embed.lookup@1")
+        self._gemm_linear = catalog.slot("gemm.linear@1")
 
     def embed(self, input_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return self.catalog.call("embed.lookup@1", {}, input_ids, weight)
+        return self._embed_lookup.run(input_ids, weight)
 
     def logits(self, hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """``hidden_states @ lm_head.weight.T`` in the weight's dtype."""
-        return self.catalog.call("gemm.linear@1", {"in": weight.shape[1], "out": weight.shape[0]},
-                                 hidden_states.to(weight.dtype), weight)
+        x = hidden_states if hidden_states.dtype == weight.dtype else hidden_states.to(weight.dtype)
+        return self._gemm_linear.run(x, weight)
 
 
 class Unit:

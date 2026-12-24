@@ -1,0 +1,20 @@
+[unit]
+id = "state.collectives"
+kind = "state"
+process = ["worker"]
+entry = "state.collectives.unit:Unit"
+
+[requires]
+services = ["comm.group@1"]
+
+[provides]
+services = ["state.collectives@1"]
+
+[capabilities]
+collective = true
+
+[config]
+"comm.pcie_ipc" = { type = "dict", default = {}, binding = "startup", doc = "Explicit FlashInfer PCIe IPC hidden, rows and dtype. Empty uses the process group." }
+
+[state]
+drain_on_reload = false

@@ -89,14 +89,17 @@ class PagedAttnBackend:
         self.operators_version = -1
         """The kernel resolution the operators were made by (``Kernels.version``)."""
 
-    def release_graphs(self) -> None:
-        self.graph_metadata.clear()
-        self.verify_metadata.clear()
-        self.graph_buffers.clear()
+    def release_graphs(self) -> object:
+        handles = (self.graph_metadata, self.verify_metadata, self.graph_buffers, self.kv_indices_buffer,
+                   self.operators)
+        self.graph_metadata = {}
+        self.verify_metadata = {}
+        self.graph_buffers = {}
         self.kv_indices_buffer = None
         self.operators = {key: op for key, op in self.operators.items() if key[0] != GRAPH}
         self.forward_metadata = None
         self.generation += 1
+        return handles
 
     def operator(self, m: Metadata) -> tuple[Any, tuple[Any, ...]] | None:
         """The operator of ``m``'s steps if it was made, by the solutions as they are now."""
@@ -124,7 +127,7 @@ class PagedAttnBackend:
             m.seq_lens.copy_(on_device(torch.tensor(lengths, dtype=torch.int64), device))
             # The slot lists and each lane's slot to store at, one kernel (SGLang's
             # create_flashinfer_kv_indices_triton, with the last slot of each row added).
-            self.kernels(m.table, KV_INDICES)(req_to_token, m.req_pool_indices, m.seq_lens, m.kv_indptr, m.kv_indices,
+            self.kernels.at(m.table, m.bucket).attn_kv_indices_v1(req_to_token, m.req_pool_indices, m.seq_lens, m.kv_indptr, m.kv_indices,
                                               m.out_cache_loc)
         else:
             decode = plan.phase == "decode" and not plan.draft_tokens  # a verify step is an extend
@@ -138,7 +141,7 @@ class PagedAttnBackend:
             kv_indices = torch.empty(int(kv_indptr_cpu[-1]), dtype=torch.int32, device=device)
             one_each = all(n == 1 for n in extend)
             out_cache_loc = torch.empty(len(rows), dtype=torch.int64, device=device) if one_each else None
-            self.kernels(table, KV_INDICES)(req_to_token, req_pool_indices,
+            self.kernels.at(table, len(rows)).attn_kv_indices_v1(req_to_token, req_pool_indices,
                                             on_device(torch.tensor(lengths, dtype=torch.int64), device), kv_indptr,
                                             kv_indices, out_cache_loc)
             if out_cache_loc is None:
@@ -202,7 +205,7 @@ class PagedAttnBackend:
         m.kv_indptr_cpu = indptr_of(lengths)
         m.kv_indptr.copy_(on_device(m.kv_indptr_cpu, device))
         m.seq_lens.copy_(on_device(torch.tensor(lengths, dtype=torch.int64), device))
-        self.kernels(GRAPH, KV_INDICES)(req_to_token, m.req_pool_indices, m.seq_lens, m.kv_indptr, m.kv_indices, None)
+        self.kernels.graph.at(m.bucket).attn_kv_indices_v1(req_to_token, m.req_pool_indices, m.seq_lens, m.kv_indptr, m.kv_indices, None)
         at = m.seq_lens[:, None] - steps + torch.arange(steps, device=device)
         m.out_cache_loc.copy_(req_to_token[m.req_pool_indices[:, None], at].flatten())
         return m
@@ -220,12 +223,13 @@ class PagedAttnBackend:
             raise RuntimeError("layers.attn ran before prepare")
         cache = self.kv.bind(layer).buffers()
         k_cache, v_cache = cache["k"], cache["v"]
-        self.kernels(m.table, "kv.store@1")(k_cache, v_cache, m.out_cache_loc, k.view(-1, num_kv_heads, head_dim),
+        ops = self.kernels.at(m.table, m.bucket or q.shape[0])
+        ops.kv_store_v1(k_cache, v_cache, m.out_cache_loc, k.view(-1, num_kv_heads, head_dim),
                                            v.view(-1, num_kv_heads, head_dim))
         shape = (num_heads, num_kv_heads, head_dim, q.dtype, k_cache.dtype)
         made = self.operator(m)
         if made is None:
-            make = self.kernels(m.table, DEFINITIONS["prefill" if m.table == "prefill" or m.extend else "decode"])
+            make = ops.attn_paged_extend_v1 if m.table == "prefill" or m.extend else ops.attn_paged_decode_v1
             buffers = None if m.table != GRAPH else {"kv_indptr": m.kv_indptr, "kv_indices": m.kv_indices,
                                                      "kv_last_page_len": m.kv_last_page_len,
                                                      **({"qo_indptr": m.qo_indptr} if m.qo_indptr is not None else {})}

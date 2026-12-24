@@ -23,7 +23,9 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
-from kernels.reference.ops import SAMPLING_EPS, TOP_K_ALL, _l2norm, _on_device, murmur_hash32, softplus
+from core.common.pinned import PinnedRing
+from kernels.reference.ops import _l2norm, softplus
+from kernels.seeded import draw_chain, parameters, renorm
 
 
 def verify_conv1d_update(x: torch.Tensor, conv_state: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
@@ -116,28 +118,9 @@ def track_steps(starts: torch.Tensor, accept_lens: torch.Tensor, grid: int) -> t
     return torch.where(crosses, (end // grid * grid - starts - 1).clamp_min(0), torch.full_like(starts, -1))
 
 
-def _seeded_coins(seeds: torch.Tensor, starts: torch.Tensor, draft_tokens: int) -> torch.Tensor:
-    """``_seeded_verify_coins``: ``[bs, D + 1]`` in ``[0, 1)``; columns ``0 .. D - 1`` decide the drafts,
-    column ``D`` the final draw."""
-    cols = torch.arange(draft_tokens + 1, device=seeds.device, dtype=torch.int64)
-    uniforms = murmur_hash32(seeds, starts, cols).to(torch.float64) / 0xFFFFFFFF
-    return uniforms.to(torch.float32).clamp_(max=1.0 - 2 ** -24)
-
-
-def _renorm(probs: torch.Tensor, top_ks: torch.Tensor, top_ps: torch.Tensor) -> torch.Tensor:
-    """``top_k_renorm_prob`` then ``top_p_renorm_prob`` per row."""
-    sorted_probs, order = probs.sort(dim=-1, descending=True)
-    ranks = torch.arange(probs.shape[-1], device=probs.device).view(1, -1)
-    sorted_probs = torch.where(ranks < top_ks.view(-1, 1), sorted_probs, 0.0)
-    sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
-    before = sorted_probs.cumsum(dim=-1) - sorted_probs
-    sorted_probs = torch.where(before < top_ps.view(-1, 1), sorted_probs, 0.0)
-    sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
-    return torch.zeros_like(probs).scatter_(-1, order, sorted_probs)
-
-
 def accept(logits: torch.Tensor, drafts: torch.Tensor, temperatures: Sequence[float], top_ps: Sequence[float],
-           top_ks: Sequence[int], seeds: Sequence[int], starts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+           top_ks: Sequence[int], seeds: Sequence[int], starts: torch.Tensor, *,
+           ring: PinnedRing | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """``spec.accept@1``: ``logits`` ``[bs, D, vocab]`` the target's at the D tokens each row verified,
     ``drafts`` ``[bs, D - 1]`` the drafts among them (the first token is the one accepted last time),
     ``starts`` ``[bs]`` each row's length before the step. Returns the tokens ``[bs, D]`` (int64; the
@@ -152,36 +135,18 @@ def accept(logits: torch.Tensor, drafts: torch.Tensor, temperatures: Sequence[fl
     bs, steps, vocab = logits.shape
     device = logits.device
     drafts = drafts.to(torch.int64)
-    temps = [1.0 if 0 <= t < SAMPLING_EPS else float(t) for t in temperatures]
-    ks = [1 if 0 <= t < SAMPLING_EPS else (TOP_K_ALL if k == -1 else int(k)) for t, k in zip(temperatures, top_ks)]
+    temps, ks = parameters(temperatures, top_ks, vocab)
     if all(k == 1 for k in ks):
         predict = logits.argmax(dim=-1)
         matches = (drafts == predict[:, :-1]).to(torch.int64)
         accept_lens = 1 + matches.cumprod(dim=1).sum(dim=1)
         return predict, accept_lens
-    scaled = logits.float() / _on_device(temps, torch.float32, device).view(-1, 1, 1)
+    stage = ring or PinnedRing()
+    scaled = logits.float() / stage.tensor(temps, torch.float32, device).view(-1, 1, 1)
     probs = torch.softmax(scaled, dim=-1).view(bs * steps, vocab)
-    probs = _renorm(probs, _on_device(ks, torch.int64, device).repeat_interleave(steps).clamp_max(vocab),
-                    _on_device(list(top_ps), torch.float32, device).repeat_interleave(steps)).view(bs, steps, vocab)
-    coins = _seeded_coins(_on_device(seeds, torch.int64, device), starts.to(torch.int64), steps)
-    rows = torch.arange(bs, device=device)
-    alive = torch.ones(bs, dtype=torch.bool, device=device)
-    accepted = torch.zeros(bs, dtype=torch.int64, device=device)
-    refused = torch.full((bs,), -1, dtype=torch.int64, device=device)
-    for j in range(steps - 1):
-        p = probs[rows, j, drafts[:, j]]
-        ok = alive & (p > 0) & (coins[:, j] < p)
-        refused = torch.where(alive & ~ok, drafts[:, j], refused)
-        accepted += ok.to(torch.int64)
-        alive &= ok
-    q = probs[rows, accepted]  # the distribution at the place drawn from
-    residual = torch.where((torch.arange(vocab, device=device).view(1, -1) == refused.view(-1, 1)), 0.0, q)
-    cdf = residual.cumsum(dim=-1)
-    u = coins[:, steps] * cdf[:, -1]
-    drawn = torch.searchsorted(cdf, u.view(-1, 1), right=True).view(-1).clamp_max(vocab - 1)
-    tokens = torch.cat([drafts, drafts[:, :1]], dim=1)
-    tokens[rows, accepted] = drawn
-    return tokens, accepted + 1
+    probs = renorm(probs, stage.tensor(ks, torch.int64, device).repeat_interleave(steps),
+                   stage.tensor(top_ps, torch.float32, device).repeat_interleave(steps)).view(bs, steps, vocab)
+    return draw_chain(probs, drafts, stage.tensor(seeds, torch.int64, device), starts)
 
 
 def post_accept(tokens: torch.Tensor, accept: torch.Tensor, starts: torch.Tensor, idx: torch.Tensor,
@@ -207,3 +172,11 @@ def post_accept(tokens: torch.Tensor, accept: torch.Tensor, starts: torch.Tensor
         kept.copy_(track_steps(st, acc, track_grid))
     else:
         kept.fill_(-1)
+
+
+def greedy_verify(logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Greedy speculative verification: argmax predictions ``[rows, D]`` and accepted lengths ``[rows]``."""
+    bs, steps, vocab = logits.shape
+    predict = logits.reshape(bs * steps, vocab).argmax(dim=-1).view(bs, steps)
+    matches = (drafts.to(torch.int64) == predict[:, :-1]).to(torch.int64)
+    return predict, 1 + matches.cumprod(dim=1).sum(dim=1)

@@ -1,6 +1,6 @@
 [package]
 name = "kernels-reference"
-version = "0.1.1"
+version = "0.2.0"
 category = "kernel"
 description = "Portable PyTorch reference op definitions and implementations (CPU and CUDA baseline)."
 tags = ["kernels", "reference", "cpu", "cuda"]

@@ -1,8 +1,8 @@
 [package]
 name = "state-kv-paged"
-version = "0.1.1"
+version = "0.2.0"
 category = "state"
-description = "Paged KV cache pool implementing StateStore (supports standard and compressed KV)."
+description = "Paged KV cache pool implementing StateStore and TransferableStore (standard and compressed KV)."
 tags = ["state", "kv", "paged", "cache"]
 
 [compat]
@@ -12,7 +12,7 @@ devices = ["cpu", "cuda"]
 
 [provides]
 services = ["state.kv.paged@1"]
-capabilities = ["state.kv.paged@1"]
+capabilities = ["state.kv.paged@1", "trait.transferable_store@1"]
 
 [requires]
 packages = []

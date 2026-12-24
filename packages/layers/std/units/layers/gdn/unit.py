@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn.functional as F
 
 from core.contracts.plan import GRAPH, GDNBackend, PersistentBatch, PlanKey
 from core.contracts.records import BatchPlan
@@ -119,8 +120,9 @@ class GDNAttnBackend:
         """Graph buckets of verify steps (doc/specs/mtp.md), by rows."""
         self.generation = 0
         self.graph_buffers: dict[str, torch.Tensor] = {}
-        self.tracked: set[int] = set()
-        """Buckets whose last replay kept states: their mask is cleared before the next one."""
+        self.tracked: set[tuple[str, int]] = set()
+        """Buckets whose last replay kept states, by (family, rows): their mask is cleared before the
+        next one. Decode and verify buckets share row counts, so each family's flag is its own."""
 
     @property
     def binding(self) -> GraphBinding:
@@ -166,14 +168,14 @@ class GDNAttnBackend:
                 rows = on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64) + 1, device)
                 m.mamba_cache_indices[:n].copy_(mapping[rows])
             lanes = self._decode_track(batch, plan, size)
-            if lanes is not None or size in self.tracked:  # the last replay of this bucket kept states
+            if lanes is not None or ("decode", size) in self.tracked:  # the last replay of this bucket kept states
                 mask, dst = lanes or ([False] * size, [0] * size)
                 assert m.track is not None and m.track.mask is not None and m.track.dst is not None
                 m.track.mask.copy_(on_device(torch.tensor(mask), device))
                 m.track.dst.copy_(on_device(torch.tensor(dst, dtype=mapping.dtype), device))
-                self.tracked.discard(size)
+                self.tracked.discard(("decode", size))
                 if lanes is not None:
-                    self.tracked.add(size)
+                    self.tracked.add(("decode", size))
             self.forward_metadata = m
             return
         rows = on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64), device)
@@ -233,7 +235,45 @@ class GDNAttnBackend:
         mask, dst = lanes or ([False] * size, [0] * size)
         m.track.mask.copy_(on_device(torch.tensor(mask), device))
         m.track.dst.copy_(on_device(torch.tensor(dst, dtype=mapping.dtype), device))
+        if lanes is not None:
+            self.tracked.add(("verify", size))
+        else:
+            self.tracked.discard(("verify", size))
         return m
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool:
+        del d_bucket
+        m = self.verify_metadata.get(v_bucket)
+        return m is not None and m.steps == steps
+
+    def prepare_verify_graph_dev(self, batch: PersistentBatch, size: int, steps: int, rids: Sequence[int],
+                                 idx_dev: torch.Tensor, start_dev: torch.Tensor, start_lb: Sequence[int]) -> bool:
+        del start_dev, start_lb
+        m = self.verify_metadata.get(size)
+        if m is None or m.steps != steps or m.track is None or m.track.mask is None or m.track.dst is None:
+            return False
+        mapping = batch.binding.buffers()[f"slots.{KIND}"]
+        device = mapping.device
+        n = len(rids)
+        m.mamba_cache_indices[n:].fill_(PAD_SLOT)
+        if n:
+            m.mamba_cache_indices[:n].copy_(mapping[idx_dev])
+        rows, dst_items, _ = batch.track(KIND)
+        lane = {int(r): i for i, r in enumerate(rids)}
+        kept = [(lane[r], d) for r, d in zip(rows, dst_items, strict=True) if r in lane]
+        if kept:
+            mask_list, dst_list = [False] * size, [0] * size
+            for i, d in kept:
+                mask_list[i], dst_list[i] = True, d + 1
+            m.track.mask.copy_(on_device(torch.tensor(mask_list), device))
+            m.track.dst.copy_(on_device(torch.tensor(dst_list, dtype=mapping.dtype), device))
+            self.tracked.add(("verify", size))
+        elif ("verify", size) in self.tracked:
+            m.track.mask.zero_()
+            m.track.dst.zero_()
+            self.tracked.discard(("verify", size))
+        self.forward_metadata = m
+        return True
 
     def _decode_track(self, batch: PersistentBatch, plan: BatchPlan, lanes: int) -> tuple[list[bool], list[int]] | None:
         """Per lane (the plan's rows, then padding), whether it keeps its state and where;
@@ -293,13 +333,15 @@ class GDNAttnBackend:
                      dev(h_dst) if h_dst else None, dev([x for w in window for x in w]).view(len(window), width)
                      if window else None)
 
-    def release_graphs(self) -> None:
-        self.graph_metadata.clear()
-        self.verify_metadata.clear()
-        self.graph_buffers.clear()
+    def release_graphs(self) -> object:
+        handles = (self.graph_metadata, self.verify_metadata, self.graph_buffers)
+        self.graph_metadata = {}
+        self.verify_metadata = {}
+        self.graph_buffers = {}
         self.tracked.clear()
         self.forward_metadata = None
         self.generation += 1
+        return handles
 
     def forward(self, layer: int, projected_qkvz: torch.Tensor, projected_ba: torch.Tensor,
                 conv_weights: torch.Tensor, bias: torch.Tensor | None, activation: str, A_log: torch.Tensor,
@@ -322,17 +364,17 @@ class GDNAttnBackend:
             return self._verify(m, layer, projected_qkvz, projected_ba, conv_states, ssm_states, conv_weights, bias,
                                 activation, A_log, dt_bias, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
         if m.decode:
-            phase = GRAPH if m.graph else "decode"
-            mixed_qkv, z, b, a = self.kernels(phase, "gdn.qkvzba_conv1d_update@1")(
+            ops = self.kernels.at(GRAPH if m.graph else "decode", projected_qkvz.shape[0])
+            mixed_qkv, z, b, a = ops.gdn_qkvzba_conv1d_update_v1(
                 projected_qkvz, projected_ba, conv_states, conv_weights, bias, cache_indices, qkv_dim, v_dim,
                 num_v_heads, head_v_dim, activation)
-            out = self.kernels(phase, "gdn.packed_decode@1")(
+            out = ops.gdn_packed_decode_v1(
                 mixed_qkv, a, b, A_log, dt_bias, head_k_dim ** -0.5, ssm_states, cache_indices, num_v_heads,
                 head_v_dim)
             if m.track is not None:
                 conv_pool, temporal_pool, last = self.states.pools()
                 if layer == last:  # every layer's state is final now
-                    self.kernels(phase, "gdn.track_states@1")(conv_pool, temporal_pool, cache_indices, m.track.mask,
+                    ops.gdn_track_states_v1(conv_pool, temporal_pool, cache_indices, m.track.mask,
                                                                m.track.dst)
             return out, z
 
@@ -345,7 +387,7 @@ class GDNAttnBackend:
         if t is not None and t.h_dst is not None and t.conv_window is not None:
             # the conv state at a position inside the input: the input before it (forward_extend)
             conv_states[t.h_dst] = mixed_qkv[t.conv_window].transpose(1, 2).to(conv_states.dtype)
-        mixed_qkv = self.kernels("prefill", "gdn.conv1d_fn@1")(  # _convolve_prefill
+        mixed_qkv = self.kernels.prefill.first.gdn_conv1d_fn_v1(  # _convolve_prefill
             mixed_qkv.transpose(0, 1), conv_weights, bias, activation, conv_states,
             m.has_initial_state, cache_indices, m.query_start_loc,
             m.extend_seq_lens_cpu).transpose(0, 1)[: mixed_qkv.shape[0]]
@@ -354,8 +396,8 @@ class GDNAttnBackend:
         query = query.view(1, actual_seq_len, num_k_heads, head_k_dim)
         key = key.view(1, actual_seq_len, num_k_heads, head_k_dim)
         value = value.view(1, actual_seq_len, num_v_heads, head_v_dim)
-        g, beta = self.kernels("prefill", "gdn.gating@1")(A_log, a, b, dt_bias)  # _prefill_gates
-        core_attn_out, _, h = self.kernels("prefill", "gdn.chunk_delta_rule@1")(query, key, value, g, beta,
+        g, beta = self.kernels.prefill.first.gdn_gating_v1(A_log, a, b, dt_bias)  # _prefill_gates
+        core_attn_out, _, h = self.kernels.prefill.first.gdn_chunk_delta_rule_v1(query, key, value, g, beta,
                                                                               ssm_states, cache_indices,
                                                                               m.query_start_loc)
         if t is not None:  # _track_mamba_state_extend
@@ -381,24 +423,64 @@ class GDNAttnBackend:
         qkv_dim = q_dim + k_dim + num_v_heads * head_v_dim
         z = projected_qkvz[:, qkv_dim:].view(tokens, num_v_heads, head_v_dim)
         b, a = projected_ba[:, :num_v_heads], projected_ba[:, num_v_heads:]
-        conv_window, kept = self.states.verify_buffers(layer)
         x = projected_qkvz[:, :qkv_dim].reshape(bs, steps, qkv_dim).transpose(1, 2)
-        mixed_qkv = self.kernels("decode", "gdn.verify_conv1d_update@1")(
+        if getattr(self.states, "replayssm", False):
+            conv_window, rawv, rawk, gk, beta_ring = self.states.verify_replay_buffers(layer)
+            mixed_qkv = self.kernels.decode.first.gdn_verify_conv1d_update_v1(
+                x, conv_states, conv_weights, bias, activation, m.mamba_cache_indices, conv_window, m.lanes)
+            mixed_qkv = mixed_qkv.transpose(1, 2).reshape(tokens, qkv_dim)
+            query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, num_v_heads * head_v_dim], dim=-1)
+            q_t = query.reshape(1, tokens, num_k_heads, head_k_dim)
+            k_t = key.reshape(1, tokens, num_k_heads, head_k_dim)
+            v_t = value.reshape(1, tokens, num_v_heads, head_v_dim)
+            if num_v_heads // num_k_heads > 1:
+                repeat = num_v_heads // num_k_heads
+                q_t = q_t.repeat_interleave(repeat, dim=2)
+                k_t = k_t.repeat_interleave(repeat, dim=2)
+            q_f = q_t.float()
+            q_f = q_f * torch.rsqrt((q_f * q_f).sum(dim=-1, keepdim=True) + 1e-6)
+            k_f = k_t.float()
+            k_f = k_f * torch.rsqrt((k_f * k_f).sum(dim=-1, keepdim=True) + 1e-6)
+            beta_f = b.float().sigmoid().view(bs, steps, num_v_heads)
+            g_f = (-A_log.float().exp() * F.softplus(a.float() + dt_bias)).view(bs, steps, num_v_heads)
+            q_s = q_f.view(bs, steps, num_v_heads, head_k_dim) * (head_k_dim ** -0.5)
+            k_s = k_f.view(bs, steps, num_v_heads, head_k_dim)
+            v_q = v_t.view(bs, steps, num_v_heads, head_v_dim).to(rawv.dtype)
+            slot = m.mamba_cache_indices.long().clamp_min(0)
+            rawv[slot] = v_q.transpose(1, 2)
+            rawk[slot] = k_s.transpose(1, 2).to(rawk.dtype)
+            gk[slot] = g_f.transpose(1, 2).unsqueeze(-1).expand(-1, -1, -1, head_k_dim)
+            beta_ring[slot] = beta_f.transpose(1, 2)
+            # Use the exact tensors stored in the ring so verify and commit replay-fold bit-identically.
+            v_s = v_q.float()
+            k_eff = k_s.to(rawk.dtype).float()
+            state = ssm_states[slot].float().transpose(-1, -2)
+            out = v_s.new_zeros(v_s.shape)
+            for j in range(steps):
+                state = state * g_f[:, j].exp()[..., None, None]
+                kv_mem = (state * k_eff[:, j][..., None]).sum(dim=-2)
+                delta = (v_s[:, j] - kv_mem) * beta_f[:, j][..., None]
+                state = state + k_eff[:, j][..., None] * delta[..., None, :]
+                out[:, j] = (state * q_s[:, j][..., None]).sum(dim=-2)
+            return out.view(1, tokens, num_v_heads, head_v_dim).to(v_t.dtype), z
+        conv_window, kept = self.states.verify_buffers(layer)
+        mixed_qkv = self.kernels.decode.first.gdn_verify_conv1d_update_v1(
             x, conv_states, conv_weights, bias, activation, m.mamba_cache_indices, conv_window, m.lanes)
         mixed_qkv = mixed_qkv.transpose(1, 2).reshape(tokens, qkv_dim)
         query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, num_v_heads * head_v_dim], dim=-1)
-        out = self.kernels("decode", "gdn.verify_recurrent@1")(
+        out = self.kernels.decode.first.gdn_verify_recurrent_v1(
             A_log, dt_bias, query.reshape(1, tokens, num_k_heads, head_k_dim),
             key.reshape(1, tokens, num_k_heads, head_k_dim), value.reshape(1, tokens, num_v_heads, head_v_dim),
             a, b, ssm_states, m.mamba_cache_indices, kept, m.lanes, steps)
         return out, z
 
-    def commit(self, steps: torch.Tensor, track_steps: torch.Tensor) -> None:
+    def commit(self, steps: torch.Tensor, track_steps: torch.Tensor, *, after_event: Any = None) -> None:
         m = self.forward_metadata
         if m is None or not m.verify or m.lanes is None:
             raise RuntimeError("layers.gdn: commit after no verify step")
+        if after_event is not None and steps.is_cuda:
+            torch.cuda.current_stream(steps.device).wait_event(after_event)
         conv_pool, temporal_pool, _ = self.states.pools()
-        conv_window, kept = self.states.verify_pools()
         n = steps.shape[0]  # the real lanes; a graph bucket's are more
         cache = m.mamba_cache_indices[:n]
         dst = m.track.dst[:n] if m.track is not None and m.track.dst is not None else torch.zeros_like(cache)
@@ -406,7 +488,47 @@ class GDNAttnBackend:
             track_steps = torch.where(m.track.mask[:n], track_steps, torch.full_like(track_steps, -1))
         else:
             track_steps = torch.full_like(track_steps, -1)
-        self.kernels("decode", "gdn.commit_states@1")(conv_pool, temporal_pool, conv_window, kept, cache,
+        if getattr(self.states, "replayssm", False):
+            conv_window, rawv, rawk, gk, beta_ring = self.states.verify_replay_pools()
+            slot = cache.long().clamp_min(0)
+            lane = m.lanes[:n].long()
+            step = steps.long()
+            track = track_steps.long()
+            dst_idx = dst.long()
+            keep = track >= 0
+            conv_pool[:, slot] = conv_window[:, lane, step].to(conv_pool.dtype)
+            conv_shape = (1, -1, *([1] * (conv_pool.dim() - 2)))
+            conv_pool[:, dst_idx] = torch.where(
+                keep.view(conv_shape), conv_window[:, lane, track.clamp_min(0)].to(conv_pool.dtype),
+                conv_pool[:, dst_idx],
+            )
+            state = temporal_pool[:, slot].float().transpose(-1, -2)  # [L, n, HV, K, V]
+            r_k = rawk[:, slot].float()
+            r_v = rawv[:, slot].float()
+            r_g = gk[:, slot].float()
+            r_b = beta_ring[:, slot].float()
+            final_state = state.clone()
+            track_state = temporal_pool[:, dst_idx].float().transpose(-1, -2)
+            for j in range(r_k.shape[3]):
+                kj = r_k[:, :, :, j, :]
+                vj = r_v[:, :, :, j, :]
+                gj = r_g[:, :, :, j, :].exp()
+                bj = r_b[:, :, :, j]
+                state = state * gj[..., None]
+                kv_mem = (state * kj[..., None]).sum(dim=-2)
+                delta = (vj - kv_mem) * bj[..., None]
+                state = state + kj[..., None] * delta[..., None, :]
+                final_state = torch.where((step == j).view(1, n, 1, 1, 1), state, final_state)
+                track_state = torch.where((keep & (track == j)).view(1, n, 1, 1, 1), state, track_state)
+            temporal_pool[:, slot] = final_state.transpose(-1, -2).to(temporal_pool.dtype)
+            temporal_pool[:, dst_idx] = torch.where(
+                keep.view(1, n, 1, 1, 1),
+                track_state.transpose(-1, -2).to(temporal_pool.dtype),
+                temporal_pool[:, dst_idx],
+            )
+            return
+        conv_window, kept = self.states.verify_pools()
+        self.kernels.decode.first.gdn_commit_states_v1(conv_pool, temporal_pool, conv_window, kept, cache,
                                                        m.lanes[:n], steps, dst, track_steps)
 
 

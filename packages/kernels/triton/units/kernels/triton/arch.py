@@ -6,13 +6,24 @@ kernels/jit/utils/arch.py, srt/utils/common.py; LICENSE.sglang), for NVIDIA GPUs
 from __future__ import annotations
 
 from functools import cache
+from typing import NamedTuple
 
 import torch
 
 
+class Architecture(NamedTuple):
+    major: int
+    minor: int
+
+
+@cache
+def get_jit_cuda_arch() -> Architecture:
+    return Architecture(*torch.cuda.get_device_capability())
+
+
 @cache
 def get_device_sm() -> int:
-    major, minor = torch.cuda.get_device_capability()
+    major, minor = get_jit_cuda_arch()
     return major * 10 + minor
 
 

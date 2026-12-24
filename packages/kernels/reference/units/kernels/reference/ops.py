@@ -45,20 +45,8 @@ import torch
 import torch.nn.functional as F
 from torch.nn.functional import scaled_dot_product_attention, softplus
 
-TOP_K_ALL = 1 << 30
-"""SGLang's ``top_k`` for the whole vocabulary (srt/sampling/sampling_params.py)."""
-SAMPLING_EPS = 1e-6
-
-
-def _on_device(values: Sequence[float] | Sequence[int] | torch.Tensor,
-               dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """Per-request sampling values on ``device`` without waiting for the queued work: from pinned
-    memory, ``non_blocking``, as SGLang's ``SamplingBatchInfo`` copies them."""
-    if isinstance(values, torch.Tensor):
-        return values.to(device=device, dtype=dtype)
-    if device.type != "cuda":
-        return torch.tensor(list(values), dtype=dtype, device=device)
-    return torch.tensor(list(values), dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+from core.common.pinned import PinnedRing
+from kernels.seeded import EPS, murmur_hash32, parameters
 
 
 # ------------------------------------------------------------------ norms
@@ -237,7 +225,10 @@ def create_flashinfer_kv_indices(req_to_token: torch.Tensor, req_pool_indices: t
     slots = req_to_token[req_pool_indices[row], (j - starts[row]).clamp_(0, width - 1)]
     kv_indices.copy_(torch.where(j < starts[rows], slots.to(kv_indices.dtype), kv_indices))
     if out_cache_loc is not None:
-        out_cache_loc.copy_(req_to_token[req_pool_indices, page_kernel_lens.long() - 1])
+        lens = page_kernel_lens.long()
+        non_empty = lens > 0
+        last = req_to_token[req_pool_indices, (lens - 1).clamp_(0, width - 1)].to(out_cache_loc.dtype)
+        out_cache_loc.copy_(torch.where(non_empty, last, out_cache_loc))
 
 
 def attention_extend(query: torch.Tensor, output: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
@@ -647,41 +638,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(mixed_qkv: torch.Tensor, a: t
 # ------------------------------------------------------------------ sampling
 
 
-def _fmix32(h: torch.Tensor) -> torch.Tensor:
-    h = h ^ (h >> 16)
-    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
-    h = h ^ (h >> 13)
-    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
-    return h ^ (h >> 16)
-
-
-def _rotl32(x: torch.Tensor, r: int) -> torch.Tensor:
-    return ((x << r) | (x >> (32 - r))) & 0xFFFFFFFF
-
-
-def _murmur3_mix(h: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    k = (k * 0xCC9E2D51) & 0xFFFFFFFF
-    k = _rotl32(k, 15)
-    k = (k * 0x1B873593) & 0xFFFFFFFF
-    h = h ^ k
-    h = _rotl32(h, 13)
-    return (h * 5 + 0xE6546B64) & 0xFFFFFFFF
-
-
-def murmur_hash32(seed: torch.Tensor, positions: torch.Tensor, col_indices: torch.Tensor) -> torch.Tensor:
-    """``murmur_hash32_kernel``: the 64-bit seed, 32-bit position and 32-bit column as four
-    32-bit blocks; ``[n, m]`` hashes, kept in int64 (every value fits in 32 bits)."""
-    assert seed.shape == positions.shape, "Seed and positions must have the same shape (n,)"
-    seed = seed.to(torch.int64)
-    rows = seed.shape[0]
-    h = torch.zeros((rows, 1), dtype=torch.int64, device=seed.device)
-    h = _murmur3_mix(h, (seed & 0xFFFFFFFF)[:, None])
-    h = _murmur3_mix(h, ((seed >> 32) & 0xFFFFFFFF)[:, None])
-    h = _murmur3_mix(h, (positions.to(torch.int64) & 0xFFFFFFFF)[:, None])
-    h = _murmur3_mix(h.expand(rows, col_indices.shape[0]), (col_indices.to(torch.int64) & 0xFFFFFFFF)[None, :])
-    return _fmix32(h ^ 16)
-
-
 def multinomial_with_seed(logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
     """A deterministic batched alternative to ``torch.multinomial``: Gumbel-max with noise from
     (seed, position, token)."""
@@ -720,24 +676,24 @@ def sample_topk(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tenso
 
 
 def sample(logits: torch.Tensor, temperatures: Sequence[float], top_ps: Sequence[float], top_ks: Sequence[int],
-           seeds: Sequence[int], positions: Sequence[int] | torch.Tensor) -> torch.Tensor:
+           seeds: Sequence[int], positions: Sequence[int] | torch.Tensor, *, ring: PinnedRing | None = None) -> torch.Tensor:
     """``sample.seeded@1``: ``Sampler.forward``'s native path, always seeded (deterministic
     inference). Requests are normalized as ``SamplingParams`` does: temperature 0 is top-k 1,
     top-k -1 the whole vocabulary. ``positions``: of each row's last input token (the model
     runner passes ``positions`` for decode, ``seq_lens - 1`` for extend). ``int32`` tokens."""
-    if all(0 <= t < SAMPLING_EPS or k == 1 for t, k in zip(temperatures, top_ks)):  # sampling_info.is_all_greedy
+    if all(0 <= t < EPS or k == 1 for t, k in zip(temperatures, top_ks)):  # sampling_info.is_all_greedy
         return torch.argmax(logits, dim=-1).to(torch.int32)
-    temps = [1.0 if 0 <= t < SAMPLING_EPS else float(t) for t in temperatures]
-    ks = [1 if 0 <= t < SAMPLING_EPS else (TOP_K_ALL if k == -1 else int(k)) for t, k in zip(temperatures, top_ks)]
+    temps, ks = parameters(temperatures, top_ks, logits.size(-1))
+    stage = ring or PinnedRing()
     device = logits.device
-    logits = logits.float().div_(_on_device(temps, torch.float32, device).view(-1, 1))
+    logits = logits.float().div_(stage.tensor(temps, torch.float32, device).view(-1, 1))
     probs = torch.softmax(logits, dim=-1)
-    seed = _on_device(seeds, torch.int64, device)
-    pos = _on_device(positions, torch.int64, device)
-    if all(k == TOP_K_ALL for k in ks) and all(p == 1.0 for p in top_ps):  # simple_sampling_case
+    seed = stage.tensor(seeds, torch.int64, device)
+    pos = stage.tensor(positions, torch.int64, device)
+    if all(k == logits.size(-1) for k in ks) and all(p == 1.0 for p in top_ps):  # simple_sampling_case
         return multinomial_with_seed(torch.log(probs), seed, pos).view(-1).to(torch.int32)
     return _top_k_top_p_sampling_from_probs_torch(
-        probs, _on_device(ks, torch.int64, device), _on_device(top_ps, torch.float32, device), seed, pos)
+        probs, stage.tensor(ks, torch.int64, device), stage.tensor(top_ps, torch.float32, device), seed, pos)
 
 
 def track_states(conv: torch.Tensor, temporal: torch.Tensor, cache_indices: torch.Tensor, mask: torch.Tensor,

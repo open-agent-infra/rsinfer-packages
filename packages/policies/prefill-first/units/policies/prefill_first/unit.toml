@@ -5,10 +5,19 @@ process = ["sched"]
 entry = "policies.prefill_first.unit:Unit"
 
 [provides]
-services = ["policy.compose@1"]
+services = ["policy.compose@1", "policy.pacing@1"]
 
 [capabilities]
 accept_config = true
 
+[reads]
+config = ["state.kv.page_size", "sched.prefill_interval", "sched.prefill_occupancy_target"]
+
 [config]
 "policy.min_chunk_tokens" = { type = "int", default = 0, binding = "live", doc = "When a prefill step already has work, do not start chunking another waiting request unless at least this many budget tokens remain (0: chunk any positive remainder)." }
+"policy.short_delta_reserve_budget" = { type = "int", default = 0, binding = "live", doc = "Reserve up to this many tokens (capped at token_budget // 2) per chunked-prefill step for short waiting requests (0: use short_reserve_tokens)." }
+"policy.short_delta_max_tokens" = { type = "int", default = 0, binding = "live", doc = "Maximum uncached delta tokens for a waiting request to qualify for short-delta reservation (0: disabled)." }
+"policy.short_reserve_tokens" = { type = "int", default = 4096, binding = "live", doc = "Reserve at most this many tokens for waiting requests when the budget is >=256. Use -1 for automatic sizing and 0 to disable." }
+"policy.short_solo_max_tokens" = { type = "int", default = 0, binding = "live", doc = "Largest waiting delta for an isolated short step, zero disables." }
+"policy.short_step_budget" = { type = "int", default = 0, binding = "live", doc = "Per-domain short step cap, zero uses the individual cap." }
+"policy.max_head_bypass" = { type = "int", default = 4, binding = "live", doc = "Force head progress after this many bypass waves." }

@@ -10,7 +10,6 @@ import triton.language as tl
 from kernels.triton.fla.index import prepare_chunk_indices
 from kernels.triton.fla.op import safe_exp
 from kernels.triton.fla.utils import (
-    autotune_cache_kwargs,
     is_tf32_supported,
 )
 from kernels.triton.fla.wy_fast import recompute_w_u_fwd
@@ -36,7 +35,7 @@ else:
         for num_warps in [1, 2, 4]
     ],
     key=["H", "Hg", "K", "BC"],
-    **autotune_cache_kwargs,
+    cache_results=True,
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kkt_solve_kernel(

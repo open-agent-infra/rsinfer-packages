@@ -1,8 +1,8 @@
 [package]
 name = "state-swa-slots"
-version = "0.1.0"
+version = "0.2.0"
 category = "state"
-description = "Fixed-size sliding-window & Engram token-tail slot pool implementing StateStore."
+description = "Fixed-size sliding-window & Engram token-tail slot pool implementing TransferableStore."
 tags = ["state", "swa", "sliding-window", "ds1017"]
 
 [compat]
@@ -12,11 +12,11 @@ devices = ["cpu", "cuda"]
 
 [provides]
 services = ["state.swa.slots@1"]
-capabilities = ["state.swa.slots@1"]
+capabilities = ["state.swa.slots@1", "trait.transferable_store@1"]
 
 [requires]
-packages = []
-capabilities = ["op.pack.base@1"]
+packages = ["cuda-build"]
+capabilities = []
 
 [entry]
 units_root = "units"
