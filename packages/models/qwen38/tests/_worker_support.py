@@ -5,6 +5,8 @@ from the executor."""
 
 from __future__ import annotations
 
+import importlib
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -77,9 +79,43 @@ def tiny_config(**kw: Any) -> Qwen3_5TextConfig:
     return Qwen3_5TextConfig(**{**args, **kw})
 
 
+def _import_hf_qwen35() -> Any:
+    """Import ``transformers.models.qwen3_5.modeling_qwen3_5`` without engine ``kernels/`` shadowing PyPI ``kernels``.
+
+    ``transformers`` 5.x executes ``from kernels import Device, ...`` inside ``hub_kernels.py``
+    when the HuggingFace ``kernels`` package is installed (common in vLLM/transformers environments).
+    RSInfer puts ``<workspace>/engine`` ahead of ``site-packages`` on ``sys.path``, where
+    ``engine/kernels`` holds RSInfer's own kernel units and shadows PyPI's ``kernels``.
+    """
+    saved_path = sys.path[:]
+    saved_kernels = {
+        name: mod for name, mod in sys.modules.items() if name == "kernels" or name.startswith("kernels.")
+    }
+    try:
+        for name in saved_kernels:
+            del sys.modules[name]
+        sys.path[:] = [
+            entry
+            for entry in sys.path
+            if not (
+                entry
+                and "site-packages" not in entry
+                and "dist-packages" not in entry
+                and (Path(entry) / "kernels" / "__init__.py").is_file()
+            )
+        ]
+        return importlib.import_module("transformers.models.qwen3_5.modeling_qwen3_5")
+    finally:
+        for name in list(sys.modules):
+            if name == "kernels" or name.startswith("kernels."):
+                del sys.modules[name]
+        sys.modules.update(saved_kernels)
+        sys.path[:] = saved_path
+
+
 def hf_model(cfg: Qwen3_5TextConfig, seed: int = 0) -> Qwen3_5ForCausalLM:
     """HF's initialization, with noise on every vector so that a misplaced norm weight shows."""
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+    Qwen3_5ForCausalLM = _import_hf_qwen35().Qwen3_5ForCausalLM
 
     torch.manual_seed(seed)
     model = Qwen3_5ForCausalLM(cfg).eval()

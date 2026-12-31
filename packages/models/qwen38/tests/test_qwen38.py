@@ -14,7 +14,9 @@ from typing import Any
 
 import pytest
 import torch
-from transformers.models.qwen3_5 import modeling_qwen3_5 as _hf_qwen35  # pre-import once before per-test sys.modules cleanup
+from _worker_support import ENGINE, WORKER_UNITS, _import_hf_qwen35, hf_model, save_checkpoint, tiny_config
+
+_hf_qwen35 = _import_hf_qwen35()  # pre-import once before per-test sys.modules cleanup
 
 del _hf_qwen35
 
@@ -24,7 +26,6 @@ from core.state.weights.unit import Refit, WeightStore
 from models.qwen38.config import Qwen3_5TextConfig as Config
 from models.qwen38.unit import Qwen3_5ForCausalLM, params
 from platforms.torch_eager import TorchEagerPlatform
-from _worker_support import ENGINE, WORKER_UNITS, hf_model, save_checkpoint, tiny_config
 
 
 def store_for(path: str, cfg: Config) -> tuple[WeightStore, Qwen3_5ForCausalLM]:
@@ -116,3 +117,18 @@ def test_a_refit_that_fails_halfway_is_undone_by_loading_the_previous_checkpoint
 def test_the_worker_units_pass_the_manifest_rules() -> None:
     errors, _ = check_tree(ENGINE, None, FrameworkModules.default())
     assert [e for e in errors if e.subject in WORKER_UNITS] == []
+
+
+def test_import_hf_qwen35_preserves_rsinfer_kernels_namespace() -> None:
+    """Engine ``kernels/`` must remain importable after importing HuggingFace's Qwen3.5 module."""
+    import kernels
+    import kernels.reference.ops as ref_ops
+
+    mod = _import_hf_qwen35()
+    assert hasattr(mod, "Qwen3_5ForCausalLM")
+    import kernels as kernels_after
+    import kernels.reference.ops as ref_ops_after
+
+    assert kernels_after is kernels
+    assert ref_ops_after is ref_ops
+    assert Path(kernels_after.__file__ or "").resolve() == (ENGINE / "kernels" / "__init__.py").resolve()
