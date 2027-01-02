@@ -6,3 +6,11 @@ entry = "policies.fcfs.unit:Unit"
 
 [provides]
 services = ["policy.order@1"]
+
+[capabilities]
+accept_config = true
+
+[config]
+"policy.order_mode" = { type = "str", default = "fcfs", binding = "live", doc = "Waiting queue order: fcfs (arrival), lpm (prefix length), spf (remaining prompt)" }
+"policy.lpm_bucket_tokens" = { type = "int", default = 4096, binding = "live", doc = "Prefix bucket width. Values <= 1 use exact prefix lengths." }
+"policy.lpm_max_wait_s" = { type = "float", default = 2.0, binding = "live", doc = "Promote requests waiting this long. Nonpositive disables aging." }

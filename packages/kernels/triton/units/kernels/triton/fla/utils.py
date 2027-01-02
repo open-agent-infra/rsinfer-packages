@@ -7,7 +7,6 @@
 
 import contextlib
 import functools
-import inspect
 from enum import Enum
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -15,9 +14,8 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 import triton
 
-autotune_cache_kwargs = (
-    {"cache_results": True} if "cache_results" in inspect.signature(triton.autotune).parameters else {}
-)
+is_nvidia = True
+is_intel = False
 
 
 def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:

@@ -11,6 +11,8 @@ services = ["state.gdn.slots@1"]
 "state.gdn.ssm_dtype" = { type = "str", default = "auto", binding = "startup", doc = "Recurrent (SSM) state dtype (SGLang's --mamba-ssm-dtype): auto, the checkpoint config's mamba_ssm_dtype, else f32; or bf16, f16, f32" }
 "state.gdn.conv_dtype" = { type = "str", default = "bf16", binding = "startup", doc = "Conv state dtype (SGLang's SGLANG_MAMBA_CONV_DTYPE): bf16, f16 or f32" }
 "state.gdn.slots" = { type = "int", default = 0, binding = "startup", doc = "Usable GDN state slots, slot 0 being padding; 0: as many as core.state.holder gives" }
+"state.gdn.replayssm" = { type = "bool", default = false, binding = "startup", doc = "ReplaySSM speculative verify: keep raw K/V/g/beta rings instead of per-step SSM snapshots (SGLang --enable-linear-replayssm-spec)" }
+"state.gdn.replayssm_rawk_dtype" = { type = "str", default = "f32", binding = "startup", doc = "ReplaySSM rawk ring dtype (f32 for Qwen3.8 GDN, bf16 for KDA fused fold)" }
 
 [requires]
 services = ["state.holder@1"]

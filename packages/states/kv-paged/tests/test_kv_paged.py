@@ -154,7 +154,7 @@ def test_kv_paged_validation_failures_preserve_existing_state() -> None:
     k0, v0, gen0 = pool.bind(0).k, pool.bind(0).v, pool.generation
 
     holder.pages = 8  # pending resize must not drop live buffers before validation
-    with pytest.raises(ValueError, match="declared twice"):
+    with pytest.raises(ValueError, match="duplicate layer declaration 0"):
         pool.declare([d0, d0])
 
     for bad_shape in ((0, 2, 8), (-4, 2, 8), ()):

@@ -1,8 +1,8 @@
 [package]
 name = "policy-prefill-first"
-version = "0.1.0"
+version = "0.2.0"
 category = "policy"
-description = "Prefill-first step composition policy with chunked prefill budget (policy.compose@1)."
+description = "Prefill-first step composition and pacing policy with chunked prefill budget (policy.compose@1, policy.pacing@1)."
 tags = ["policy", "scheduler", "prefill"]
 
 [compat]
@@ -11,8 +11,8 @@ python = ">=3.12"
 devices = ["cpu", "cuda"]
 
 [provides]
-services = ["policy.compose@1"]
-capabilities = ["policy.compose@1"]
+services = ["policy.compose@1", "policy.pacing@1"]
+capabilities = ["policy.compose@1", "policy.pacing@1"]
 
 [requires]
 packages = []

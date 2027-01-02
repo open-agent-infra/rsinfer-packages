@@ -1,6 +1,6 @@
 [package]
 name = "kernels-torch-graph"
-version = "0.1.0"
+version = "0.2.0"
 category = "kernel"
 description = "CUDA-graph-safe PyTorch kernel wrappers registered into kernels.catalog@1."
 tags = ["kernels", "cuda-graph", "gpu"]
@@ -15,7 +15,7 @@ services = []
 capabilities = ["op.pack.torch_graph@1"]
 
 [requires]
-packages = ["kernels-reference"]
+packages = ["kernels-reference>=0.2.0"]
 capabilities = []
 
 [entry]

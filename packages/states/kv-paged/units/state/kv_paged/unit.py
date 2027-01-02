@@ -9,12 +9,14 @@ and page 0 is the scratch item ``-1``.
 
 Qwen3.8's full-attention layers declare ``k`` and ``v`` ``[page_size, kv_heads, head_dim]``. DS 1017's
 layers that produce compressed KV declare the latent ``kv`` and the indexer's key ``ik`` (2026-11-14):
-a latent stands for ``ratio`` tokens, so a page holds ``page_size / ratio`` of them, as DeepInfer's
-cache does (a tensor declared ``[entries, ...]`` with ``entries`` dividing ``page_size``): the buffer
+a latent stands for ``ratio`` tokens, so a page holds ``page_size / ratio`` of them
+(a tensor declared ``[entries, ...]`` with ``entries`` dividing ``page_size``): the buffer
 is ``[(pages + 1) * entries, ...]``, entry ``e`` of page ``p`` at row ``p * entries + e``.
 """
 
 from __future__ import annotations
+
+from core.context.resources import ResourceKind
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,6 +25,7 @@ from typing import Any
 import torch
 
 from core.contracts.state import StateDecl
+from core.contracts.storage import TransferBufferDesc
 
 KIND = "kv.paged"
 
@@ -107,10 +110,11 @@ class KVPool:
         return self.holder.items(KIND) if self.holder is not None else 0
 
     def declare(self, decls: Sequence[StateDecl]) -> None:
+        decls = list(decls)
         seen: set[int] = set()
         for d in decls:
             if d.layer in seen:
-                raise ValueError(f"{KIND}: layer {d.layer} is declared twice")
+                raise ValueError(f"{KIND}: duplicate layer declaration {d.layer}")
             if d.kind != KIND or d.tokens_per_item != self.page_size:
                 raise ValueError(f"{KIND} holds pages of {self.page_size} tokens, not {d.kind} {d.tokens_per_item}")
             for name, (shape, _) in d.tensors.items():
@@ -173,8 +177,108 @@ class KVPool:
     def clear(self, items: Sequence[int]) -> None:
         """Nothing: attention reads only the slots a request wrote (SGLang never zeroes KV)."""
 
+    def item_nbytes(self) -> int:
+        return sum(self.decls[layer].tensors[name][0][0] * tensor[0].numel() * tensor.element_size()
+                   for layer, tensors in self.tensors.items() for name, tensor in tensors.items())
+
+    def item_views(self, item: int) -> dict[int, dict[str, torch.Tensor]]:
+        """Direct contiguous slices of one usable page across all layers and fields."""
+        if item < 0 or item >= self.pages:
+            raise ValueError("KV export items outside usable pages")
+        out: dict[int, dict[str, torch.Tensor]] = {}
+        for layer, tensors in self.tensors.items():
+            layer_out: dict[str, torch.Tensor] = {}
+            for name, tensor in tensors.items():
+                per = self.decls[layer].tensors[name][0][0]
+                base = (item + 1) * per
+                layer_out[name] = tensor[base : base + per].detach()
+            out[layer] = layer_out
+        return out
+
+    def export_items(self, items: Sequence[int], *, pin_memory: bool = False,
+                     non_blocking: bool = False) -> dict[int, dict[str, torch.Tensor]]:
+        """Independent CPU copies of complete pages, including compressed KV fields.
+
+        Uses direct contiguous per-page slices rather than index gathers, avoiding
+        temporary device index allocations and per-call ``pin_memory`` overhead.
+        """
+        if any(i < 0 or i >= self.pages for i in items):
+            raise ValueError("KV export items outside usable pages")
+        out: dict[int, dict[str, torch.Tensor]] = {}
+        for layer, tensors in self.tensors.items():
+            layer_out: dict[str, torch.Tensor] = {}
+            for name, tensor in tensors.items():
+                per = self.decls[layer].tensors[name][0][0]
+                is_cuda = tensor.device.type == "cuda"
+                pin = pin_memory and is_cuda
+                nb = non_blocking and is_cuda
+                dst = torch.empty((len(items) * per, *tensor.shape[1:]), dtype=tensor.dtype,
+                                  device="cpu", pin_memory=pin)
+                for idx, pid in enumerate(items):
+                    base = (pid + 1) * per
+                    dst[idx * per : (idx + 1) * per].copy_(tensor[base : base + per], non_blocking=nb)
+                layer_out[name] = dst
+            out[layer] = layer_out
+        return out
+
+    def validate_items(self, items: Sequence[int], snapshot: Mapping[int, Mapping[str, torch.Tensor]]) -> None:
+        """Validate the whole snapshot before any destination page is overwritten."""
+        if len(set(items)) != len(items) or any(i < 0 or i >= self.pages for i in items):
+            raise ValueError("KV restore items must be distinct usable pages")
+        if snapshot.keys() != self.tensors.keys():
+            raise ValueError("KV snapshot layers do not match")
+        for layer, tensors in self.tensors.items():
+            if snapshot[layer].keys() != tensors.keys():
+                raise ValueError("KV snapshot fields do not match")
+            for name, tensor in tensors.items():
+                source = snapshot[layer][name]
+                per = self.decls[layer].tensors[name][0][0]
+                if (source.device.type != "cpu" or source.dtype != tensor.dtype
+                        or tuple(source.shape) != (len(items) * per, *tensor.shape[1:])):
+                    raise ValueError("KV snapshot shape, dtype or device does not match")
+
+    def import_items(self, items: Sequence[int], snapshot: Mapping[int, Mapping[str, torch.Tensor]], *,
+                     non_blocking: bool = False) -> None:
+        self.validate_items(items, snapshot)
+        for layer, tensors in self.tensors.items():
+            for name, tensor in tensors.items():
+                per = self.decls[layer].tensors[name][0][0]
+                nb = non_blocking and tensor.device.type == "cuda"
+                source = snapshot[layer][name]
+                for idx, pid in enumerate(items):
+                    base = (pid + 1) * per
+                    tensor[base : base + per].copy_(source[idx * per : (idx + 1) * per], non_blocking=nb)
+
     def invalidate(self) -> None:
         """Nothing to do here: the ledger drops its prefix index, so no request reads old contents."""
+
+    def transfer_buffers(self, *, optional_layers: frozenset[int] = frozenset()) -> list[TransferBufferDesc]:
+        """Self-describing contiguous buffer descriptors for ``TransferableStore``."""
+        out: list[TransferBufferDesc] = []
+        for layer in sorted(self.tensors):
+            decl = self.decls[layer]
+            is_optional = int(layer) in optional_layers
+            for name in sorted(self.tensors[layer]):
+                tensor = self.tensors[layer][name]
+                if not tensor.is_contiguous():
+                    raise ValueError(f"{KIND} transfer requires contiguous tensor layer={layer} {name}")
+                per = int(decl.tensors[name][0][0])
+                item_stride = per * tensor[0].numel() * tensor.element_size()
+                storage = tensor.untyped_storage()
+                out.append(TransferBufferDesc(
+                    kind=KIND,
+                    key=f"L{layer}.{name}",
+                    tensor=tensor,
+                    base_ptr=int(tensor.data_ptr()),
+                    storage_ptr=int(storage.data_ptr()),
+                    storage_nbytes=int(storage.nbytes()),
+                    item_stride_bytes=item_stride,
+                    per_item_rows=per,
+                    shape=(per, *tuple(int(x) for x in tensor.shape[1:])),
+                    dtype_str=str(tensor.dtype),
+                    optional=is_optional,
+                ))
+        return out
 
     def _free_layer(self, layer: int) -> None:
         """Its buffers go, and so does its declaration: declared again (a rollback declares the
@@ -195,5 +299,5 @@ class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
         self.pool = KVPool(ctx.platform, config["state.kv.page_size"], config["state.kv.pages"],
                            ctx.use("state.holder@1"), sized_from={"state.kv.dtype": config["state.kv.dtype"]})
-        ctx.effect(lambda: self.pool.free, label="kv buffers")
+        ctx.retire("kv buffers", self.pool.free, ResourceKind.BACKING)
         ctx.provide("state.kv.paged@1", self.pool)

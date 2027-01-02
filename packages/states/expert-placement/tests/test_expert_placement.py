@@ -1,5 +1,5 @@
-"""``state.expert_placement`` and ``policies.eplb`` (expert parallel load balancing,
-doc/specs/v1-ds1017.md stage 3): several ranks in one process, each on a thread, their collectives a
+"""``state.expert_placement`` and ``policies.eplb`` (expert parallel load balancing):
+several ranks in one process, each on a thread, their collectives a
 barrier (``Ranks``). A slot's rows hold the number of the expert whose weights they are, so a slot
 that was given the wrong rows shows."""
 

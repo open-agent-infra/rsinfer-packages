@@ -1,0 +1,25 @@
+[package]
+name = "state-graph-scratch"
+version = "0.1.0"
+category = "state"
+description = "High-water-mark scratch arenas and descriptor leases for CUDA-graph-captured execution."
+tags = ["state", "cuda-graph", "scratch"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda"]
+
+[provides]
+services = []
+capabilities = ["graph.scratch@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_graph_scratch.py"]

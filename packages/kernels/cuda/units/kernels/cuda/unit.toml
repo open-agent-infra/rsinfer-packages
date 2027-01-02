@@ -5,6 +5,7 @@ process = ["worker"]
 entry = "kernels.cuda.unit:Unit"
 # Compiled ahead of a reload, while the engine serves (core.change): the load then finds it built.
 build = "kernels.cuda.ops:build"
+build_inputs = ["*.cu", "*.cuh", "units/kernels/cuda/*.cu", "units/kernels/cuda/*.cuh"]
 
 [requires]
 services = ["kernels.catalog@1"]

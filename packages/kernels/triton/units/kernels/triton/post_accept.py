@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=("bs", "stride_t_b", "track_grid"))
+@triton.jit(do_not_specialize=["bs", "stride_t_b", "track_grid"])
 def _fused_post_accept_kernel(
     tokens_ptr,
     accept_ptr,

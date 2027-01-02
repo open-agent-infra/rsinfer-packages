@@ -1,13 +1,139 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adapted from DeepInfer a679bb86, csrc/engine/scheduler.hpp and csrc/cuda_utils.cpp.
-Our ledger owns the pins. Disjoint slot moves use a single device grid across the per-layer tensors.
-License in engine/policies/eplb/LICENSE.deepinfer.
+"""Fused slot copy and zero kernels across per-layer state tensors.
+Disjoint slot moves use a single device grid across the per-layer tensors.
 """
 
 from functools import cache
 from typing import Any
 
-from kernels.cuda_build import build_cuda_extension
+import torch
+
+from core.common.pinned import PinnedRing
+
+_triton_mod: Any = None
+_slot_copy_1_u64_kernel: Any = None
+_slot_copy_u64_kernel: Any = None
+try:
+    import triton as _triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    @(_triton.jit(do_not_specialize=["src", "dst"]))  # pyright: ignore[reportUntypedFunctionDecorator]
+    def _slot_copy_1_u64_kernel_impl(
+        ptrs_ptr,
+        qwords_ptr,
+        src,
+        dst,
+        BLOCK_Q: tl.constexpr,
+    ):
+        """Zero-H2D single-move/clear kernel (src < 0 clears dst)."""
+        pid_t = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        nq = tl.load(qwords_ptr + pid_f)
+        offs = pid_t * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        mask = offs < nq
+        base_bytes = tl.load(ptrs_ptr + pid_f)
+        dst_p = (base_bytes + dst * nq * 8).to(tl.pointer_type(tl.uint64))
+        if src < 0:
+            tl.store(dst_p + offs, tl.zeros((BLOCK_Q,), dtype=tl.uint64), mask=mask)
+        else:
+            src_p = (base_bytes + src * nq * 8).to(tl.pointer_type(tl.uint64))
+            val = tl.load(src_p + offs, mask=mask)
+            tl.store(dst_p + offs, val, mask=mask)
+
+    @(_triton.jit)  # pyright: ignore[reportUntypedFunctionDecorator]
+    def _slot_copy_u64_kernel_impl(
+        ptrs_ptr,
+        qwords_ptr,
+        srcs_ptr,
+        dsts_ptr,
+        BLOCK_Q: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        pid_m = tl.program_id(2)
+        nq = tl.load(qwords_ptr + pid_f)
+        offs = pid_t * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        mask = offs < nq
+        base_bytes = tl.load(ptrs_ptr + pid_f)
+        src = tl.load(srcs_ptr + pid_m)
+        dst = tl.load(dsts_ptr + pid_m)
+        dst_p = (base_bytes + dst * nq * 8).to(tl.pointer_type(tl.uint64))
+        if src < 0:
+            tl.store(dst_p + offs, tl.zeros((BLOCK_Q,), dtype=tl.uint64), mask=mask)
+        else:
+            src_p = (base_bytes + src * nq * 8).to(tl.pointer_type(tl.uint64))
+            val = tl.load(src_p + offs, mask=mask)
+            tl.store(dst_p + offs, val, mask=mask)
+
+    _triton_mod = _triton
+    _slot_copy_1_u64_kernel = _slot_copy_1_u64_kernel_impl
+    _slot_copy_u64_kernel = _slot_copy_u64_kernel_impl
+except ImportError:
+    pass
+
+_HAS_TRITON: bool = _triton_mod is not None
+
+
+def triton_clone_and_zero(
+    buffers: list[torch.Tensor],
+    moves: list[tuple[int, int]],
+    zeros: list[int],
+    *,
+    meta_cache: tuple[int, torch.Tensor, torch.Tensor, int, PinnedRing] | None = None,
+    generation: int = 0,
+) -> tuple[int, torch.Tensor, torch.Tensor, int, PinnedRing] | None:
+    """Single-launch non-blocking Triton uint64 slot copy/zero across all SWA layers."""
+    if not _HAS_TRITON or not buffers or (not moves and not zeros):
+        return meta_cache
+    dev = buffers[0].device
+    if dev.type != "cuda":
+        return meta_cache
+    if (
+        meta_cache is None
+        or meta_cache[0] != generation
+        or meta_cache[1].device != dev
+        or meta_cache[1].numel() != len(buffers)
+    ):
+        ptrs: list[int] = []
+        qwords: list[int] = []
+        for buf in buffers:
+            if not buf.is_contiguous() or buf.device != dev or buf.ndim < 1 or buf.shape[0] <= 0:
+                return None
+            slot_bytes = (buf.numel() // buf.shape[0]) * buf.element_size()
+            if (slot_bytes & 7) != 0 or (buf.data_ptr() & 7) != 0:
+                return None
+            ptrs.append(buf.data_ptr())
+            qwords.append(slot_bytes // 8)
+        ptrs_t = torch.tensor(ptrs, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+        qw_t = torch.tensor(qwords, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+        max_q = max(qwords, default=0)
+        meta_cache = (generation, ptrs_t, qw_t, max_q, PinnedRing())
+    _, ptrs_t, qw_t, max_q, pins = meta_cache
+    if max_q == 0:
+        return meta_cache
+    all_srcs: list[int] = []
+    all_dsts: list[int] = []
+    for s, d in moves:
+        if s != d:
+            all_srcs.append(int(s))
+            all_dsts.append(int(d))
+    for d in zeros:
+        all_srcs.append(-1)
+        all_dsts.append(int(d))
+    n_ops = len(all_dsts)
+    if n_ops == 0:
+        return meta_cache
+    block_q = 1024
+    if n_ops == 1:
+        _slot_copy_1_u64_kernel[(_triton_mod.cdiv(max_q, block_q), len(buffers))](
+            ptrs_t, qw_t, all_srcs[0], all_dsts[0], BLOCK_Q=block_q, num_warps=4
+        )
+        return meta_cache
+    s_t, d_t = pins.upload(torch.tensor([all_srcs, all_dsts], dtype=torch.int64), dev)
+    _slot_copy_u64_kernel[(_triton_mod.cdiv(max_q, block_q), len(buffers), n_ops)](
+        ptrs_t, qw_t, s_t, d_t, BLOCK_Q=block_q, num_warps=4
+    )
+    return meta_cache
 
 SOURCE = r"""
 #include <torch/extension.h>
@@ -120,4 +246,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
 
 @cache
 def operator() -> Any:
+    from kernels.native_build import build_cuda_extension
+
     return build_cuda_extension("rsinfer_swa_slots", "slot_copy.cu", SOURCE)

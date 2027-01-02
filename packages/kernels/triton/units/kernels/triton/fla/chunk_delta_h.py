@@ -17,7 +17,6 @@ from kernels.triton.fla.index import (
 )
 from kernels.triton.fla.op import exp, exp2, safe_exp
 from kernels.triton.fla.utils import (
-    autotune_cache_kwargs,
     is_nvidia_hopper,
 )
 
@@ -49,7 +48,7 @@ GDN_CHUNK_H_NUM_STAGES = 2
         )
     ],
     key=["H", "K", "V", "BT", "USE_GK", "NT_BUCKET"],
-    **autotune_cache_kwargs,
+    cache_results=True,
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(

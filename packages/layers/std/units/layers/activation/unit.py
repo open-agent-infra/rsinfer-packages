@@ -12,16 +12,16 @@ class Activation:
     """``layers.activation@1``."""
 
     def __init__(self, catalog: Any) -> None:
-        self.catalog = catalog
+        self._act_silu_and_mul = (catalog.slot("act.silu_and_mul@1", fp32=0), catalog.slot("act.silu_and_mul@1", fp32=1))
+        self._act_sigmoid_mul = catalog.slot("act.sigmoid_mul@1")
 
     def silu_and_mul(self, x: torch.Tensor) -> torch.Tensor:
-        shape = {"hidden": x.shape[-1] // 2, "fp32": int(x.dtype == torch.float32)}
-        return self.catalog.call("act.silu_and_mul@1", shape, x)
+        return self._act_silu_and_mul[int(x.dtype == torch.float32)].run(x)
 
     def sigmoid_mul(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """``x * sigmoid(gate)``. The kernel may work in place, as SGLang's does: ``x`` is not to be
         used afterwards."""
-        return self.catalog.call("act.sigmoid_mul@1", {"hidden": x.shape[-1]}, x, gate)
+        return self._act_sigmoid_mul.run(x, gate)
 
 
 class Unit:

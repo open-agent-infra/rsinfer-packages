@@ -12,16 +12,17 @@ class Norm:
     """``layers.norm@1``."""
 
     def __init__(self, catalog: Any) -> None:
-        self.catalog = catalog
+        self._norm_gemma_rms = catalog.slot("norm.gemma_rms@1")
+        self._norm_rms_gated = catalog.slot("norm.rms_gated@1")
 
     def gemma_rms(self, x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None = None
                   ) -> Any:
         """``normed``, or ``(normed, x + residual)`` with a residual. With a residual the kernel may
         work in place, as SGLang's does: ``x`` and ``residual`` are not to be used afterwards."""
-        return self.catalog.call("norm.gemma_rms@1", {"hidden": x.shape[-1]}, x, weight, eps, residual)
+        return self._norm_gemma_rms.run(x, weight, eps, residual)
 
     def rms_gated(self, x: torch.Tensor, weight: torch.Tensor, z: torch.Tensor, eps: float) -> torch.Tensor:
-        return self.catalog.call("norm.rms_gated@1", {"hidden": x.shape[-1]}, x, weight, None, z, eps, None, True)
+        return self._norm_rms_gated.run(x, weight, None, z, eps, None, True)
 
 
 class Unit:

@@ -1,8 +1,8 @@
 [package]
 name = "state-gdn-slots"
-version = "0.1.0"
+version = "0.2.0"
 category = "state"
-description = "GDN/Mamba recurrent conv + temporal state slot pool (state.gdn.slots@1)."
+description = "GDN/Mamba recurrent conv + temporal state slot pool implementing TransferableStore (state.gdn.slots@1)."
 tags = ["state", "gdn", "mamba", "recurrent", "ssm"]
 
 [compat]
@@ -12,7 +12,7 @@ devices = ["cpu", "cuda"]
 
 [provides]
 services = ["state.gdn.slots@1"]
-capabilities = ["state.gdn.slots@1"]
+capabilities = ["state.gdn.slots@1", "trait.transferable_store@1"]
 
 [requires]
 packages = []

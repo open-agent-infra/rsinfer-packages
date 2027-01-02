@@ -42,5 +42,7 @@ def create_flashinfer_kv_indices_triton(
         data = tl.load(req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + kv_start + offset, mask=mask)
         tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
     if out_cache_loc_ptr is not None:
-        last = tl.load(req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + kv_end - 1)
-        tl.store(out_cache_loc_ptr + pid, last)
+        # a row with no tokens of its own has no last slot: kv_end - 1 is the slot before the row
+        if kv_end > kv_start:
+            last = tl.load(req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + kv_end - 1)
+            tl.store(out_cache_loc_ptr + pid, last)

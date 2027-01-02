@@ -1,11 +1,7 @@
-"""What the backend units ``layers.attn`` and ``layers.gdn`` share (a library, not a unit): the
-kernel solutions a backend calls, fixed once at start from the backend configured for each phase
-(stage2-contract.md §5.5.3, §8.1), as SGLang fixes its attention and linear-attention backends
-from ``--prefill-attention-backend``, ``--linear-attn-decode-backend`` and the like."""
+"""Compile the target's sparse solution ranges to indexed, slotted call sites."""
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -13,71 +9,100 @@ from core.contracts.kernels import KernelFn
 from core.contracts.plan import GRAPH
 
 PHASES = ("prefill", "decode")
+type Calls = Mapping[str, Mapping[str, Mapping[str, int]]]
+
+
+def attribute(name: str) -> str:
+    return name.replace(".", "_").replace("@", "_v")
+
+
+class Buckets:
+    def __init__(self, bounds: tuple[int, ...], slots: list[Any]) -> None:
+        self.slots = tuple(slots)
+        self.first = slots[0]
+        self.index = [0]
+        if len(bounds) > 1:
+            for i, end in enumerate(bounds):
+                self.index.extend([i] * (end + 1 - len(self.index)))
+
+    def at(self, rows: int) -> Any:
+        return self.first if len(self.slots) == 1 else self.slots[self.index[rows]]
+
 
 class Kernels:
-    """The solutions of one backend, per phase and definition."""
-
     def __init__(self, catalog: Any, config: Any, prefix: str) -> None:
-        """``prefix``: the backend's config keys, ``<prefix>.backend`` and ``<prefix>.<phase>_backend``
-        (empty: the former)."""
         self.catalog = catalog
-        self.keys = {phase: f"{prefix}.{phase}_backend" if config[f"{prefix}.{phase}_backend"] else f"{prefix}.backend"
-                     for phase in PHASES}
-        self.backends = {phase: config[key] for phase, key in self.keys.items()}
-        self.fns: dict[tuple[str, str], KernelFn] = {}
-        self.calls: Mapping[str, Mapping[str, Mapping[str, int]]] = {}
+        self.keys = {p: f"{prefix}.{p}_backend" if config[f"{prefix}.{p}_backend"] else f"{prefix}.backend"
+                     for p in PHASES}
+        self.backends = {p: config[key] for p, key in self.keys.items()}
+        self.calls: Calls = {}
         self.shared: frozenset[str] = frozenset()
         self.outside: frozenset[str] = frozenset()
         self.version = -1
-        """The catalog's version when the solutions were fixed."""
+        self._captured: dict[str, str] = {}
+        self.prefill: Buckets
+        self.decode: Buckets
+        self.graph: Buckets
 
-    def resolve(self, calls: Mapping[str, Mapping[str, Mapping[str, int]]],
-                shared: frozenset[str] = frozenset(), outside: frozenset[str] = frozenset()
+    def resolve(self, calls: Calls, shared: frozenset[str] = frozenset(), outside: frozenset[str] = frozenset()
                 ) -> dict[str, dict[str, str]]:
-        """``calls``: phase -> definition -> the shape it is called with. Returns phase -> the backend
-        and each definition's solution, a fallback to the reference marked; and under ``GRAPH`` the
-        decode definitions again for a captured step, ``""`` where nothing capturable fits.
-
-        ``shared``: the definitions that are not the backend's own kernels (the store into the
-        KV pool, which in SGLang is the pool's ``set_kv_buffer`` under every attention backend). A
-        named backend that brings none runs them as ``auto`` would.
-
-        ``outside``: the definitions a step calls before its forward, outside any graph (a backend's
-        ``fetch``): a captured step runs the decode step's solution of them, capturable or not."""
-        version = self.catalog.version
-        fns: dict[tuple[str, str], KernelFn] = {}
-        out: dict[str, dict[str, str]] = {}
-        for table, phase in (*((phase, phase) for phase in calls), (GRAPH, "decode")):
+        result: dict[str, dict[str, str]] = {}
+        for table, phase in (("prefill", "prefill"), ("decode", "decode"), (GRAPH, "decode")):
             backend = self.backends[phase]
             chosen = {"backend": backend}
-            for definition, shape in calls.get(phase, {}).items():
-                capture = table == GRAPH and definition not in outside
-                try:
+            definitions = calls.get(phase, {})
+            bounds = self.catalog.dispatch.buckets(table, list(definitions))
+            keys = tuple(map(attribute, definitions))
+            functions = type("Functions", (), {"__slots__": keys + tuple("provider_" + k for k in keys)})
+            slots: list[Any] = []
+            for end in bounds:
+                row = functions()
+                for name, shape in definitions.items():
+                    capture = table == GRAPH and name not in outside
                     try:
-                        selected = self.catalog.select(definition, shape, backend, capture=capture)
-                    except LookupError:
-                        if definition not in shared:
-                            raise
-                        selected = self.catalog.select(definition, shape, capture=capture)
-                except LookupError as e:
-                    if table == GRAPH:  # the plan records no graph, and says which kernel is why
-                        chosen[definition] = ""
-                        continue
-                    raise ValueError(f"{self.keys[phase]} = {backend!r}: {e}") from None
-                fns[table, definition] = self.catalog.resolve(selected.solution)
-                chosen[definition] = selected.solution + (" (fallback)" if selected.fallback else "")
-            out[table] = chosen
-        self.fns, self.calls, self.shared, self.outside, self.version = fns, calls, shared, outside, version
-        return out
+                        try:
+                            selected = self.catalog.select(name, shape, backend, capture=capture, phase=table, rows=end)
+                        except LookupError:
+                            if name not in shared or backend == "auto":
+                                raise
+                            selected = self.catalog.select(name, shape, capture=capture, phase=table, rows=end)
+                    except LookupError as e:
+                        if table == GRAPH:
+                            chosen[name] = ""
+                            continue
+                        raise ValueError(f"{self.keys[phase]} = {backend!r}: {e}") from None
+                    setattr(row, attribute(name), self.catalog.resolve(selected.solution))
+                    setattr(row, "provider_" + attribute(name), selected.solution.partition(".")[0])
+                    if chosen.get(name) != "":
+                        chosen[name] = selected.solution + (" (fallback)" if selected.fallback else "")
+                slots.append(row)
+            setattr(self, table, Buckets(bounds, slots))
+            result[table] = chosen
+        self.calls, self.shared, self.outside, self.version = calls, shared, outside, self.catalog.version
+        self._captured = result[GRAPH]
+        return result
+
+    def optional(self, name: str, phase: str, **shape: int) -> KernelFn | None:
+        backend = self.backends["decode" if phase == GRAPH else phase]
+        solution = self.catalog.optional(name, shape, backend, phase)
+        if solution is None:
+            return None
+        if phase == GRAPH:
+            self._captured[name] = solution
+        return self.catalog.resolve(solution)
+
+    def workspace(self, name: str, phase: str) -> Any:
+        make = self.optional(name, phase)
+        return None if make is None else make()
+
+    def at(self, phase: str, rows: int) -> Any:
+        buckets = self.graph if phase == GRAPH else self.decode if phase == "decode" else self.prefill
+        return buckets.at(rows)
 
     def __call__(self, phase: str, definition: str) -> KernelFn:
-        """The fixed solution; resolved again first if the catalog's registrations changed since (a
-        kernel unit reloaded), so that the new code runs."""
-        if self.calls and self.catalog.version != self.version:
-            print(f"layers: kernels resolved again: {self.resolve(self.calls, self.shared, self.outside)}",
-                  file=sys.stderr, flush=True)
-        try:
-            return self.fns[phase, definition]
-        except KeyError:
-            raise RuntimeError(f"{definition} has no solution for {phase}: the backend was not resolved "
-                               "(core.plan resolves every backend at start)") from None
+        """Diagnostic surface, including standalone catalog edits without a serving plan."""
+        if self.version == -1:
+            raise LookupError("no serving plan resolved")
+        if self.version != self.catalog.version:
+            self.resolve(self.calls, self.shared, self.outside)
+        return getattr(self.at(phase, 1), attribute(definition))

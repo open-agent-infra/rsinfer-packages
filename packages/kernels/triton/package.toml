@@ -1,9 +1,9 @@
 [package]
 name = "kernels-triton"
-version = "0.1.1"
+version = "0.2.1"
 category = "kernel"
-description = "Triton fused kernels for GDN/Mamba, QK RMSNorm+RoPE+Gate, and causal conv1d."
-tags = ["kernels", "triton", "gdn", "qwen38", "gpu"]
+description = "Triton fused kernels for GDN/Mamba, KDA/MLA, QK RMSNorm+RoPE+Gate, causal conv1d, and sampling."
+tags = ["kernels", "triton", "gdn", "kda", "qwen38", "gpu"]
 
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
@@ -17,7 +17,7 @@ services = []
 capabilities = ["op.pack.triton@1"]
 
 [requires]
-packages = ["kernels-reference>=0.1.1"]
+packages = ["kernels-reference>=0.2.0"]
 capabilities = []
 
 [entry]
@@ -28,4 +28,4 @@ pytest = ["tests/test_triton_catalog.py"]
 
 [adapt]
 design = "DESIGN.md"
-notes = "Triton kernels for Qwen3.8 GDN/attention ops. Check arch.py for target SM tile heuristics."
+notes = "Triton kernels for GDN/KDA/attention/sampling ops. Check arch.py for target SM tile heuristics."
